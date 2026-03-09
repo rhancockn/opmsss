@@ -40,6 +40,53 @@ def _standardize_columns(data, *, omit_nan=False):
     return data / _safe_std(data, omit_nan=omit_nan)[np.newaxis, :]
 
 
+def _resolve_opm_picks(info, picks, exclude, *, interpolate_bads):
+    if interpolate_bads and exclude == "bads":
+        exclude = []
+    return _picks_to_idx(info, picks, none="meg", exclude=exclude, with_ref_meg=False)
+
+
+def _good_mask_from_bads(info):
+    bads = set(info["bads"])
+    return np.array([name not in bads for name in info["ch_names"]], bool)
+
+
+def _selector_from_mask(mask):
+    mask = np.asarray(mask, bool)
+    selector = np.zeros((int(np.sum(mask)), len(mask)), float)
+    selector[np.arange(selector.shape[0]), np.where(mask)[0]] = 1.0
+    return selector
+
+
+def _log_reconstructed_meg_bads(info):
+    recons = [ch for ch in info["bads"] if ch in info["ch_names"]]
+    if recons:
+        logger.info("    Bad MEG channels being reconstructed: %s", recons)
+    else:
+        logger.info("    No bad MEG channels")
+
+
+def _reset_selected_meg_bads(info, ch_names):
+    ch_names = set(ch_names)
+    meg_picks = _picks_to_idx(info, "meg", none="meg", exclude=[], with_ref_meg=False)
+    meg_names = {info["ch_names"][pick] for pick in meg_picks if info["ch_names"][pick] in ch_names}
+    info["bads"] = [bad for bad in info["bads"] if bad not in meg_names]
+
+
+def _fit_full_operator(basis, good_mask):
+    good_mask = np.asarray(good_mask, bool)
+    if not np.any(good_mask):
+        raise ValueError("All picked MEG channels are marked bad; cannot fit harmonics.")
+    selector = _selector_from_mask(good_mask)
+    return basis @ pinv(basis[good_mask]) @ selector
+
+
+def _orth_projector_basis(operator):
+    residual = np.eye(operator.shape[0]) - operator
+    basis = orth(residual.T)
+    return basis.T
+
+
 def _plm(x, degree, order):
     b = (-1) ** order * 2**degree
     pl = np.zeros_like(x, dtype=float)
@@ -708,12 +755,16 @@ def _compute_amm_model(
     mode="paper",
     origin="auto",
     origin_frame="meg",
+    interpolate_bads=False,
 ):
     _check_option("mode", mode, ("paper", "matlab"))
     origin = _check_origin(origin)
     origin_frame = _normalize_origin_frame(origin_frame)
     fit_frame = "meg" if isinstance(origin, str) else origin_frame
     pos, ori = _get_amm_sensor_geometry(info, coord_frame=fit_frame)
+    good_mask = _good_mask_from_bads(info)
+    if interpolate_bads and not np.any(good_mask):
+        raise ValueError("All picked MEG channels are marked bad; cannot fit harmonics.")
     if isinstance(origin, str):
         spheroid = _fit_amm_spheroid(pos, ori)
         fit_origin = spheroid["origin"]
@@ -729,11 +780,18 @@ def _compute_amm_model(
     external = _spm_epharm(v, n, a, b, ext_order)
     internal = _spm_ipharm(v, n, a, b, int_order, mode=mode)
     internal = _reduce_internal_basis(internal, reducerank)
+    n_fit = int(np.sum(good_mask)) if interpolate_bads else info["nchan"]
+    n_dims = external.shape[1] + internal.shape[1]
+    if n_dims > n_fit:
+        raise ValueError(
+            "Not enough good channel dimensions for requested int_order/ext_order: "
+            f"{n_dims} basis vectors for {n_fit} fitting channels."
+        )
     u_ext, s_ext, _ = svd(external, full_matrices=False)
     tol_ext = np.finfo(float).eps * max(external.shape) * (s_ext[0] if s_ext.size else 1.0)
     rank_ext = int(np.sum(s_ext > tol_ext))
-    u_ext = u_ext[:, :rank_ext]
-    pout = u_ext @ u_ext.T
+    ext_basis = u_ext[:, :rank_ext]
+    pout = ext_basis @ ext_basis.T
     rout = np.eye(len(info["ch_names"])) - pout
     amm_matrix = rout @ internal
     u_amm, s_amm, _ = svd(amm_matrix, full_matrices=False)
@@ -742,18 +800,23 @@ def _compute_amm_model(
     logger.info("AMM selected %d channels", len(info["ch_names"]))
     logger.info("AMM design rank: %d", rank_amm)
     logger.info("AMM design condition number: %.6g", cond_amm)
-    u_keep = u_amm[:, :rank_amm]
-    projector = u_keep @ u_keep.T
+    keep_basis = u_amm[:, :rank_amm]
+    projector = keep_basis @ keep_basis.T
     projector = 0.5 * (projector + projector.T)
-    rejected = np.eye(projector.shape[0]) - projector
-    rejected = 0.5 * (rejected + rejected.T)
-    evals, evecs = np.linalg.eigh(rejected)
-    reject_basis = evecs[:, evals > 0.5]
+    if interpolate_bads:
+        _log_reconstructed_meg_bads(info)
+        operator = _fit_full_operator(keep_basis, good_mask)
+        external_operator = _fit_full_operator(ext_basis, good_mask)
+    else:
+        operator = projector
+        external_operator = pout
+    reject_basis = _orth_projector_basis(operator)
     return dict(
         external=external,
         internal=internal,
         projector=projector,
-        external_projector=pout,
+        external_projector=external_operator,
+        exact_operator=operator,
         rejected_basis=reject_basis,
         rank=rank_amm,
         condition=cond_amm,
@@ -763,6 +826,8 @@ def _compute_amm_model(
         fit_mode=fit_mode,
         a=a,
         b=b,
+        good_mask=good_mask,
+        interpolate_bads=bool(interpolate_bads),
     )
 
 
@@ -775,6 +840,7 @@ def _make_amm_projection(
     mode="paper",
     origin="auto",
     origin_frame="meg",
+    interpolate_bads=False,
 ):
     model = _compute_amm_model(
         info,
@@ -784,8 +850,9 @@ def _make_amm_projection(
         mode=mode,
         origin=origin,
         origin_frame=origin_frame,
+        interpolate_bads=interpolate_bads,
     )
-    data = model["rejected_basis"].T
+    data = model["rejected_basis"]
     proj_data = dict(
         col_names=info["ch_names"],
         row_names=None,
@@ -793,6 +860,8 @@ def _make_amm_projection(
         ncol=info["nchan"],
         nrow=data.shape[0],
     )
+    if model["interpolate_bads"]:
+        proj_data["amm_operator"] = model["exact_operator"].copy()
     proj = Projection(
         active=False,
         data=proj_data,
@@ -811,6 +880,18 @@ def _get_active_projector(info):
     return make_projector(projs, info["ch_names"], bads=info["bads"], include_active=True)[0]
 
 
+def _get_active_projector_excluding(info, prefix):
+    projs = [
+        deepcopy(proj)
+        for proj in info["projs"]
+        if proj["active"] and not proj["desc"].startswith(prefix)
+    ]
+    if not projs:
+        return None
+    info_like = dict(ch_names=info["ch_names"], bads=info["bads"], projs=projs)
+    return _get_active_projector(info_like)
+
+
 def _get_amm_proj(info):
     projs = [proj for proj in info["projs"] if proj["desc"].startswith(_AMM_PROJ_PREFIX)]
     if len(projs) != 1:
@@ -819,6 +900,24 @@ def _get_amm_proj(info):
             f"found {len(projs)}."
         )
     return deepcopy(projs[0])
+
+
+def _get_amm_operator(proj, ch_names=None):
+    operator = proj["data"].get("amm_operator")
+    if operator is None:
+        return None
+    operator = np.array(operator, float)
+    proj_names = proj["data"]["col_names"]
+    if operator.shape != (len(proj_names), len(proj_names)):
+        raise ValueError("Stored AMM operator shape does not match projector channel names.")
+    if ch_names is None or list(ch_names) == proj_names:
+        return operator
+    name_to_idx = {name: idx for idx, name in enumerate(proj_names)}
+    try:
+        order = [name_to_idx[name] for name in ch_names]
+    except KeyError as exc:
+        raise ValueError(f"Channel {exc.args[0]!r} missing from stored AMM operator.") from exc
+    return operator[np.ix_(order, order)]
 
 
 def _run_temporal_cca(data, projector, external_projector, *, corr_limit, window_samp):
@@ -861,6 +960,7 @@ def compute_proj_amm(
     mode="paper",
     origin="auto",
     origin_frame="meg",
+    interpolate_bads=False,
     verbose=None,
 ):
     """Generate an AMM projector for OPM MEG data.
@@ -889,7 +989,9 @@ def compute_proj_amm(
         Coordinate frame for `origin` when a numeric origin is supplied.
         ``'meg'``/``'device'`` uses device coordinates.
     """
-    picks = _picks_to_idx(info, picks, none="meg", exclude=exclude, with_ref_meg=False)
+    picks = _resolve_opm_picks(
+        info, picks, exclude, interpolate_bads=interpolate_bads
+    )
     info = pick_info(info, picks)
     proj, _ = _make_amm_projection(
         info,
@@ -899,6 +1001,7 @@ def compute_proj_amm(
         mode=mode,
         origin=origin,
         origin_frame=origin_frame,
+        interpolate_bads=interpolate_bads,
     )
     return [proj]
 
@@ -917,6 +1020,7 @@ def adaptive_multipole_model(
     mode="paper",
     origin="auto",
     origin_frame="meg",
+    interpolate_bads=False,
     copy=True,
     verbose=None,
 ):
@@ -930,8 +1034,11 @@ def adaptive_multipole_model(
     _validate_type(raw, BaseRaw, "raw")
     raw_amm = raw.copy() if copy else raw
     raw_amm.load_data()
-    picks = _picks_to_idx(
-        raw_amm.info, picks, none="meg", exclude=exclude, with_ref_meg=False
+    picks = _resolve_opm_picks(
+        raw_amm.info,
+        picks,
+        exclude,
+        interpolate_bads=interpolate_bads,
     )
     info = pick_info(raw_amm.info, picks)
     proj, model = _make_amm_projection(
@@ -942,14 +1049,15 @@ def adaptive_multipole_model(
         mode=mode,
         origin=origin,
         origin_frame=origin_frame,
+        interpolate_bads=interpolate_bads,
     )
     picked = raw_amm.get_data(picks=picks)
-    projected = model["projector"] @ picked
+    projected = model["exact_operator"] @ picked
     if corr_limit < 1.0:
         window_samp = max(int(round(window * raw_amm.info["sfreq"])), 1)
         projected, removed = _run_temporal_cca(
             picked,
-            model["projector"],
+            model["exact_operator"],
             model["external_projector"],
             corr_limit=corr_limit,
             window_samp=window_samp,
@@ -961,7 +1069,12 @@ def adaptive_multipole_model(
     proj["active"] = True
     with raw_amm.info._unlock():
         raw_amm.info["projs"].append(proj)
-    raw_amm._projector = _get_active_projector(raw_amm.info)
+        if interpolate_bads:
+            _reset_selected_meg_bads(raw_amm.info, info["ch_names"])
+    if interpolate_bads:
+        raw_amm._projector = _get_active_projector_excluding(raw_amm.info, _AMM_PROJ_PREFIX)
+    else:
+        raw_amm._projector = _get_active_projector(raw_amm.info)
     return raw_amm
 
 
@@ -973,12 +1086,14 @@ def apply_amm_to_forward(forward, raw, *, copy=True, verbose=None):
     fwd = forward.copy() if copy else forward
     raw_out = raw.copy() if copy else raw
     amm_proj = _get_amm_proj(raw_out.info)
-    proj_op, _, _ = make_projector(
-        [amm_proj],
-        fwd["sol"]["row_names"],
-        bads=fwd["info"]["bads"],
-        include_active=True,
-    )
+    proj_op = _get_amm_operator(amm_proj, fwd["sol"]["row_names"])
+    if proj_op is None:
+        proj_op, _, _ = make_projector(
+            [amm_proj],
+            fwd["sol"]["row_names"],
+            bads=fwd["info"]["bads"],
+            include_active=True,
+        )
     fwd["sol"]["data"] = proj_op @ fwd["sol"]["data"]
     fwd["_orig_sol"] = proj_op @ fwd["_orig_sol"]
     if fwd["sol_grad"] is not None:

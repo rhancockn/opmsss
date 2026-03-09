@@ -15,11 +15,17 @@ from mne.utils import _check_option, _validate_type, logger, verbose
 
 from .amm import (
     _check_origin,
-    _get_active_projector,
     _get_amm_sensor_geometry,
+    _get_active_projector,
+    _get_active_projector_excluding,
+    _good_mask_from_bads,
+    _log_reconstructed_meg_bads,
     _normalize_origin_frame,
+    _orth_projector_basis,
     _plm,
     _rank_and_cond,
+    _reset_selected_meg_bads,
+    _resolve_opm_picks,
 )
 
 _ITSSS_PROJ_PREFIX = "itSSS:"
@@ -215,10 +221,17 @@ def _x_iterative(sn, phi, int_order, ext_order, n_iter=5):
     return x
 
 
-def _extract_itsss_components(model, phi):
+def _extract_itsss_components(model, phi, *, good_mask=None):
+    if good_mask is None:
+        fit_sn = model["sn"]
+        fit_phi = phi
+    else:
+        good_mask = np.asarray(good_mask, bool)
+        fit_sn = model["sn"][good_mask]
+        fit_phi = phi[good_mask]
     x_norm = _x_iterative(
-        model["sn"],
-        phi,
+        fit_sn,
+        fit_phi,
         model["int_order"],
         model["ext_order"],
         n_iter=model["n_iter"],
@@ -248,12 +261,6 @@ def _itsss_temporal_tsss(phi_in, phi_out, *, corr_limit):
     beta = noise_vec.T @ phi_in.T
     mod = noise_vec @ beta
     return phi_in - mod.T, int(np.sum(mask))
-
-
-def _orth_projector_basis(operator):
-    residual = np.eye(operator.shape[0]) - operator
-    basis = orth(residual.T)
-    return basis.T
 
 
 def _build_itsss_projection(info, operator, *, int_order, ext_order, n_iter, mode, origin_mode, origin_frame):
@@ -300,19 +307,6 @@ def _get_itsss_operator(proj, ch_names=None):
         raise ValueError(f"Channel {exc.args[0]!r} missing from stored itSSS operator.") from exc
     return operator[np.ix_(order, order)]
 
-
-def _get_active_projector_excluding(info, prefix):
-    projs = [
-        deepcopy(proj)
-        for proj in info["projs"]
-        if proj["active"] and not proj["desc"].startswith(prefix)
-    ]
-    if not projs:
-        return None
-    info_like = dict(ch_names=info["ch_names"], bads=info["bads"], projs=projs)
-    return _get_active_projector(info_like)
-
-
 def _compute_itsss_model(
     info,
     *,
@@ -322,6 +316,7 @@ def _compute_itsss_model(
     mode="paper",
     origin="auto",
     origin_frame="meg",
+    interpolate_bads=False,
 ):
     _check_option("mode", mode, ("paper", "matlab"))
     if int_order < ext_order:
@@ -331,11 +326,15 @@ def _compute_itsss_model(
     origin_frame = _normalize_origin_frame(origin_frame)
     pos, ori = _get_amm_sensor_geometry(info, coord_frame=origin_frame)
     origin, origin_mode, origin_frame = _as_origin(origin, origin_frame, pos=pos)
+    good_mask = _good_mask_from_bads(info)
+    if interpolate_bads and not np.any(good_mask):
+        raise ValueError("All picked MEG channels are marked bad; cannot fit harmonics.")
     n_dims = (int_order + 1) ** 2 + (ext_order + 1) ** 2 - 2
-    if n_dims > info["nchan"]:
+    n_fit = int(np.sum(good_mask)) if interpolate_bads else info["nchan"]
+    if n_dims > n_fit:
         raise ValueError(
-            "Not enough channel dimensions for requested int_order/ext_order: "
-            f"{n_dims} basis vectors for {info['nchan']} channels."
+            "Not enough good channel dimensions for requested int_order/ext_order: "
+            f"{n_dims} basis vectors for {n_fit} fitting channels."
         )
     sin = _itsss_vslm(pos, ori, int_order, regular=False, origin=origin)
     sout = _itsss_vslm(pos, ori, ext_order, regular=True, origin=origin)
@@ -362,9 +361,10 @@ def _compute_itsss_model(
             dim_in=sin.shape[1],
         ),
         ident,
+        good_mask=good_mask if interpolate_bads else None,
     )
-    projector = phi_in
-    outer_projector = phi_out
+    if interpolate_bads:
+        _log_reconstructed_meg_bads(info)
     return dict(
         pos=pos,
         ori=ori,
@@ -381,13 +381,15 @@ def _compute_itsss_model(
         n_iter=n_iter,
         dim_in=sin.shape[1],
         dim_out=sout.shape[1],
-        projector=projector,
-        outer_projector=outer_projector,
+        projector=phi_in,
+        outer_projector=phi_out,
         projector_rank=rank,
         projector_condition=cond,
         x_identity=x,
         xin_identity=xin,
         xout_identity=xout,
+        good_mask=good_mask,
+        interpolate_bads=bool(interpolate_bads),
     )
 
 
@@ -400,6 +402,7 @@ def _make_itsss_projection(
     mode="paper",
     origin="auto",
     origin_frame="meg",
+    interpolate_bads=False,
 ):
     model = _compute_itsss_model(
         info,
@@ -409,6 +412,7 @@ def _make_itsss_projection(
         mode=mode,
         origin=origin,
         origin_frame=origin_frame,
+        interpolate_bads=interpolate_bads,
     )
     proj = _build_itsss_projection(
         info,
@@ -435,10 +439,13 @@ def compute_proj_itsss(
     mode="paper",
     origin="auto",
     origin_frame="meg",
+    interpolate_bads=False,
     verbose=None,
 ):
     """Generate the spatial itSSS projector metadata for OPM MEG data."""
-    picks = _picks_to_idx(info, picks, none="meg", exclude=exclude, with_ref_meg=False)
+    picks = _resolve_opm_picks(
+        info, picks, exclude, interpolate_bads=interpolate_bads
+    )
     info = pick_info(info, picks)
     proj, _ = _make_itsss_projection(
         info,
@@ -448,6 +455,7 @@ def compute_proj_itsss(
         mode=mode,
         origin=origin,
         origin_frame=origin_frame,
+        interpolate_bads=interpolate_bads,
     )
     return [proj]
 
@@ -465,6 +473,7 @@ def iterated_signal_space_separation(
     mode="paper",
     origin="auto",
     origin_frame="meg",
+    interpolate_bads=False,
     copy=True,
     verbose=None,
 ):
@@ -477,7 +486,9 @@ def iterated_signal_space_separation(
         raise ValueError("n_iter must be at least 1.")
     raw_sss = raw.copy() if copy else raw
     raw_sss.load_data()
-    picks = _picks_to_idx(raw_sss.info, picks, none="meg", exclude=exclude, with_ref_meg=False)
+    picks = _resolve_opm_picks(
+        raw_sss.info, picks, exclude, interpolate_bads=interpolate_bads
+    )
     info = pick_info(raw_sss.info, picks)
     proj, model = _make_itsss_projection(
         info,
@@ -487,9 +498,14 @@ def iterated_signal_space_separation(
         mode=mode,
         origin=origin,
         origin_frame=origin_frame,
+        interpolate_bads=interpolate_bads,
     )
     picked = raw_sss.get_data(picks=picks)
-    _, _, _, _, phi_in, phi_out, _ = _extract_itsss_components(model, picked)
+    _, _, _, _, phi_in, phi_out, _ = _extract_itsss_components(
+        model,
+        picked,
+        good_mask=model["good_mask"] if interpolate_bads else None,
+    )
     projected = phi_in
     removed = 0
     if corr_limit < 1.0:
@@ -501,6 +517,8 @@ def iterated_signal_space_separation(
     proj["active"] = True
     with raw_sss.info._unlock():
         raw_sss.info["projs"].append(proj)
+        if interpolate_bads:
+            _reset_selected_meg_bads(raw_sss.info, info["ch_names"])
     # The exact itSSS spatial operator is oblique, so keep it in projection
     # metadata and avoid asking MNE to reconstruct it as orthogonal SSP.
     raw_sss._projector = _get_active_projector_excluding(raw_sss.info, _ITSSS_PROJ_PREFIX)

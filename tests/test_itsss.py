@@ -170,6 +170,48 @@ def test_iterated_signal_space_separation_projects_meg_only(opm_raw):
     assert projs[0]["active"] is True
 
 
+def test_iterated_signal_space_separation_interpolate_bads_reconstructs_and_clears(opm_raw):
+    raw = opm_raw.copy()
+    meg_picks = mne.pick_types(raw.info, meg=True, exclude=[])
+    stim_picks = mne.pick_types(raw.info, stim=True, exclude=[])
+    bad_meg = raw.ch_names[meg_picks[0]]
+    bad_stim = raw.ch_names[stim_picks[0]]
+    with raw.info._unlock():
+        raw.info["bads"] = [bad_meg, bad_stim]
+    raw_sss = iterated_signal_space_separation(
+        raw,
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        interpolate_bads=True,
+    )
+    proj = [proj for proj in raw_sss.info["projs"] if proj["desc"].startswith("itSSS:")][0]
+    operator = _get_itsss_operator(proj)
+    want_meg = operator @ raw.get_data(picks=meg_picks)
+    assert_allclose(raw_sss.get_data(picks=meg_picks), want_meg, atol=1e-12)
+    assert bad_meg not in raw_sss.info["bads"]
+    assert bad_stim in raw_sss.info["bads"]
+    assert raw_sss._projector is None
+
+
+def test_compute_proj_itsss_interpolate_bads_requires_enough_good_channels(opm_raw):
+    info = opm_raw.info.copy()
+    meg_names = [opm_raw.ch_names[p] for p in mne.pick_types(opm_raw.info, meg=True, exclude=[])]
+    with info._unlock():
+        info["bads"] = meg_names[5:]
+    with pytest.raises(ValueError, match="Not enough good channel dimensions"):
+        compute_proj_itsss(info, int_order=2, ext_order=1, n_iter=2, interpolate_bads=True)
+
+
+def test_compute_proj_itsss_interpolate_bads_rejects_all_bad(opm_raw):
+    info = opm_raw.info.copy()
+    meg_names = [opm_raw.ch_names[p] for p in mne.pick_types(opm_raw.info, meg=True, exclude=[])]
+    with info._unlock():
+        info["bads"] = meg_names
+    with pytest.raises(ValueError, match="All picked MEG channels are marked bad"):
+        compute_proj_itsss(info, int_order=1, ext_order=1, n_iter=2, interpolate_bads=True)
+
+
 def test_iterated_signal_space_separation_temporal_tsss():
     base_raw = read_raw_fif(opm_fname, preload=False)
     meg_names = [base_raw.ch_names[p] for p in mne.pick_types(base_raw.info, meg=True, exclude=[])]
@@ -233,6 +275,40 @@ def test_apply_itsss_to_forward_reorders_rows(opm_raw):
     assert_allclose(fwd_sss["_orig_sol"], expected @ sol)
     assert_allclose(fwd_sss["sol_grad"]["data"], expected @ sol_grad)
     assert not any(proj["desc"].startswith("itSSS:") for proj in raw_inv.info["projs"])
+
+
+def test_apply_itsss_to_forward_uses_interpolated_operator(opm_raw):
+    raw = opm_raw.copy()
+    meg_picks = mne.pick_types(raw.info, meg=True, exclude=[])
+    bad_meg = raw.ch_names[meg_picks[0]]
+    with raw.info._unlock():
+        raw.info["bads"] = [bad_meg]
+    raw_sss = iterated_signal_space_separation(
+        raw,
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        interpolate_bads=True,
+    )
+    proj = [proj for proj in raw_sss.info["projs"] if proj["desc"].startswith("itSSS:")][0]
+    row_names = proj["data"]["col_names"][::-1]
+    fwd_info = mne.create_info(row_names, raw_sss.info["sfreq"], ch_types="mag")
+    sol = np.arange(len(row_names) * 6, dtype=float).reshape(len(row_names), 6)
+    forward = Forward(
+        dict(
+            sol=dict(data=sol.copy(), row_names=row_names, nrow=sol.shape[0], ncol=sol.shape[1]),
+            _orig_sol=sol.copy(),
+            sol_grad=None,
+            _orig_sol_grad=None,
+            info=fwd_info,
+            nchan=len(row_names),
+            nsource=2,
+            source_ori=FIFF.FIFFV_MNE_FREE_ORI,
+        )
+    )
+    expected = _get_itsss_operator(proj, row_names)
+    fwd_sss, _ = apply_itsss_to_forward(forward, raw_sss)
+    assert_allclose(fwd_sss["sol"]["data"], expected @ sol)
 
 
 @pytest.mark.parametrize("regular", (True, False))
