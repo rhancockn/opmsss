@@ -1,0 +1,23 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local package/install artifacts
+.venv/
+venv/
+
+# Reference and data directories
+docs/
+data/
+mne/
+spm/
+.DS_Store

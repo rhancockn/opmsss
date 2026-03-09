@@ -1,0 +1,358 @@
+# Authors: The OpenAI Codex agent and contributors.
+# License: BSD-3-Clause
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+from scipy.linalg import pinv
+
+import mne
+from mne._fiff.constants import FIFF
+from mne._fiff.pick import pick_info
+from mne.forward.forward import Forward
+from mne.io import RawArray, read_raw_fif
+from mne.transforms import Transform, apply_trans
+from mne.utils import catch_logging
+from opmsss import (
+    apply_itsss_to_forward,
+    compute_proj_itsss,
+    iterated_signal_space_separation,
+)
+from opmsss.amm import _get_amm_sensor_geometry
+from opmsss.itsss import (
+    _compute_itsss_model,
+    _get_itsss_operator,
+    _extract_itsss_components,
+    _itsss_temporal_tsss,
+    _itsss_vslm,
+)
+
+root = Path(__file__).resolve().parents[1]
+opm_fname = root / "data" / "opm-noise_meg.fif"
+itsss_dir = root / "docs" / "itsss"
+
+
+@pytest.fixture(scope="module")
+def opm_raw():
+    raw = read_raw_fif(opm_fname, preload=False)
+    meg_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, meg=True, exclude=[])]
+    stim_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, stim=True, exclude=[])]
+    raw.pick(meg_names + stim_names[:1]).crop(0, 1).load_data()
+    return raw
+
+
+@pytest.fixture(scope="module")
+def matlab_env():
+    try:
+        import matlab
+        import matlab.engine
+    except Exception as exc:
+        pytest.skip(f"matlab.engine unavailable: {exc}")
+    try:
+        eng = matlab.engine.connect_matlab("MATLAB_893")
+    except Exception as exc:
+        pytest.skip(f"MATLAB_893 unavailable: {exc}")
+    eng.addpath(str(itsss_dir), nargout=0)
+    return matlab, eng
+
+
+def _matlab_scalar(value):
+    return float(value)
+
+
+def _center_positions(pos):
+    return pos - np.mean(pos, axis=0, keepdims=True)
+
+
+def _make_model_from_geometry(pos, ori, int_order, ext_order, n_iter):
+    sin = _itsss_vslm(pos, ori, int_order, regular=False, origin=np.zeros(3))
+    sout = _itsss_vslm(pos, ori, ext_order, regular=True, origin=np.zeros(3))
+    s = np.concatenate([sin, sout], axis=1)
+    col_norms = np.linalg.norm(s, axis=0)
+    return dict(
+        sin=sin,
+        sout=sout,
+        s=s,
+        sn=s / col_norms[np.newaxis, :],
+        col_norms=col_norms,
+        int_order=int_order,
+        ext_order=ext_order,
+        n_iter=n_iter,
+        dim_in=sin.shape[1],
+    )
+
+
+def test_compute_proj_itsss_smoke(opm_raw):
+    projs = compute_proj_itsss(opm_raw.info, int_order=2, ext_order=1, n_iter=2)
+    assert len(projs) == 1
+    proj = projs[0]
+    assert proj["desc"].startswith("itSSS:")
+    assert proj["active"] is False
+    assert proj["data"]["ncol"] == len(mne.pick_types(opm_raw.info, meg=True, exclude=[]))
+    operator = _get_itsss_operator(proj)
+    assert operator.shape == (proj["data"]["ncol"], proj["data"]["ncol"])
+    assert np.isfinite(operator).all()
+
+
+def test_compute_proj_itsss_explicit_default_matches_centroid(opm_raw):
+    meg_picks = mne.pick_types(opm_raw.info, meg=True, exclude=[])
+    info = pick_info(opm_raw.info, meg_picks)
+    pos, _ = _get_amm_sensor_geometry(info, coord_frame="meg")
+    centroid = np.mean(pos, axis=0)
+    implicit = compute_proj_itsss(info, int_order=2, ext_order=1, n_iter=2)[0]
+    explicit = compute_proj_itsss(
+        info,
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        origin=centroid,
+        origin_frame="meg",
+    )[0]
+    assert_allclose(_get_itsss_operator(implicit), _get_itsss_operator(explicit), atol=1e-12)
+
+
+def test_compute_proj_itsss_fixed_origin_meg_head_equivalence(opm_raw):
+    meg_picks = mne.pick_types(opm_raw.info, meg=True, exclude=[])
+    info = pick_info(opm_raw.info, meg_picks)
+    trans = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.015],
+            [0.0, 1.0, 0.0, -0.01],
+            [0.0, 0.0, 1.0, 0.02],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    )
+    with info._unlock():
+        info["dev_head_t"] = Transform("meg", "head", trans)
+    pos_meg, _ = _get_amm_sensor_geometry(info, coord_frame="meg")
+    origin_meg = np.mean(pos_meg, axis=0)
+    origin_head = apply_trans(info["dev_head_t"], origin_meg)
+    proj_meg = compute_proj_itsss(
+        info,
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        origin=origin_meg,
+        origin_frame="meg",
+    )[0]
+    proj_head = compute_proj_itsss(
+        info,
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        origin=origin_head,
+        origin_frame="head",
+    )[0]
+    assert_allclose(_get_itsss_operator(proj_meg), _get_itsss_operator(proj_head), atol=1e-10)
+
+
+def test_iterated_signal_space_separation_projects_meg_only(opm_raw):
+    meg_picks = mne.pick_types(opm_raw.info, meg=True, exclude=[])
+    stim_picks = mne.pick_types(opm_raw.info, stim=True, exclude=[])
+    raw = opm_raw.copy()
+    proj = compute_proj_itsss(raw.info, int_order=2, ext_order=1, n_iter=2)[0]
+    want_meg = _get_itsss_operator(proj) @ raw.get_data(picks=meg_picks)
+    want_stim = raw.get_data(picks=stim_picks)
+    with catch_logging(verbose=True) as log:
+        raw_sss = iterated_signal_space_separation(
+            raw, int_order=2, ext_order=1, n_iter=2, corr_limit=1.0
+        )
+    log_text = log.getvalue()
+    assert "itSSS design rank" in log_text
+    assert "itSSS design condition number" in log_text
+    assert "itSSS temporal tSSS disabled" in log_text
+    assert_allclose(raw_sss.get_data(picks=meg_picks), want_meg, atol=1e-12)
+    assert_allclose(raw_sss.get_data(picks=stim_picks), want_stim, atol=0.0)
+    projs = [proj for proj in raw_sss.info["projs"] if proj["desc"].startswith("itSSS:")]
+    assert len(projs) == 1
+    assert projs[0]["active"] is True
+
+
+def test_iterated_signal_space_separation_temporal_tsss():
+    base_raw = read_raw_fif(opm_fname, preload=False)
+    meg_names = [base_raw.ch_names[p] for p in mne.pick_types(base_raw.info, meg=True, exclude=[])]
+    info = pick_info(base_raw.info, mne.pick_channels(base_raw.ch_names, meg_names, ordered=True))
+    sfreq = 200.0
+    with info._unlock():
+        info["sfreq"] = sfreq
+        info["projs"] = []
+        info["bads"] = []
+    model = _compute_itsss_model(info, int_order=2, ext_order=1, n_iter=2, origin=np.zeros(3))
+    assert model["sin"].shape[1] >= 2
+    assert model["sout"].shape[1] >= 1
+    times = np.arange(400) / sfreq
+    corr_sig = np.sin(2 * np.pi * 8 * times)
+    uncorr_sig = np.sin(2 * np.pi * 13 * times + 0.3)
+    data = (
+        model["sin"][:, [0]] * corr_sig[np.newaxis, :]
+        + 0.5 * model["sin"][:, [1]] * uncorr_sig[np.newaxis, :]
+        + model["sout"][:, [0]] * corr_sig[np.newaxis, :]
+    )
+    raw = RawArray(data, info, verbose="error")
+    spatial = iterated_signal_space_separation(
+        raw.copy(), int_order=2, ext_order=1, n_iter=2, origin=np.zeros(3), corr_limit=1.0
+    )
+    temporal = iterated_signal_space_separation(
+        raw.copy(), int_order=2, ext_order=1, n_iter=2, origin=np.zeros(3), corr_limit=0.1
+    )
+    coeff_spatial = pinv(model["sin"][:, :2]) @ spatial.get_data()
+    coeff_temporal = pinv(model["sin"][:, :2]) @ temporal.get_data()
+    assert np.linalg.norm(coeff_temporal[0]) < 0.4 * np.linalg.norm(coeff_spatial[0])
+    assert_allclose(coeff_temporal[1], coeff_spatial[1], rtol=0.05, atol=1e-6)
+
+
+def test_apply_itsss_to_forward_reorders_rows(opm_raw):
+    raw_sss = iterated_signal_space_separation(opm_raw.copy(), int_order=2, ext_order=1, n_iter=2)
+    proj = [proj for proj in raw_sss.info["projs"] if proj["desc"].startswith("itSSS:")][0]
+    row_names = proj["data"]["col_names"][::-1]
+    fwd_info = mne.create_info(row_names, raw_sss.info["sfreq"], ch_types="mag")
+    sol = np.arange(len(row_names) * 6, dtype=float).reshape(len(row_names), 6)
+    sol_grad = np.arange(len(row_names) * 18, dtype=float).reshape(len(row_names), 18)
+    forward = Forward(
+        dict(
+            sol=dict(data=sol.copy(), row_names=row_names, nrow=sol.shape[0], ncol=sol.shape[1]),
+            _orig_sol=sol.copy(),
+            sol_grad=dict(
+                data=sol_grad.copy(),
+                row_names=row_names,
+                nrow=sol_grad.shape[0],
+                ncol=sol_grad.shape[1],
+            ),
+            _orig_sol_grad=sol_grad.copy(),
+            info=fwd_info,
+            nchan=len(row_names),
+            nsource=2,
+            source_ori=FIFF.FIFFV_MNE_FREE_ORI,
+        )
+    )
+    expected = _get_itsss_operator(proj, row_names)
+    fwd_sss, raw_inv = apply_itsss_to_forward(forward, raw_sss)
+    assert_allclose(fwd_sss["sol"]["data"], expected @ sol)
+    assert_allclose(fwd_sss["_orig_sol"], expected @ sol)
+    assert_allclose(fwd_sss["sol_grad"]["data"], expected @ sol_grad)
+    assert not any(proj["desc"].startswith("itSSS:") for proj in raw_inv.info["projs"])
+
+
+@pytest.mark.parametrize("regular", (True, False))
+def test_itsss_vslm_matlab_parity(matlab_env, regular):
+    matlab, eng = matlab_env
+    pos = np.array(
+        [
+            [-0.02, 0.09, -0.01],
+            [0.02, 0.08, 0.03],
+            [0.01, 0.10, -0.04],
+            [-0.03, 0.11, 0.02],
+        ]
+    )
+    ori = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ]
+    )
+    pos = _center_positions(pos)
+    want = eng.spm_opm_vslm(
+        {
+            "v": matlab.double(pos.tolist()),
+            "o": matlab.double(ori.tolist()),
+            "li": _matlab_scalar(2),
+            "reg": _matlab_scalar(1 if regular else 0),
+        },
+        nargout=1,
+    )
+    got = _itsss_vslm(pos, ori, 2, regular=regular, origin=np.zeros(3))
+    assert_allclose(got, np.array(want), rtol=1e-10, atol=1e-10)
+
+
+def test_tsss_opm_matlab_parity_spatial(matlab_env):
+    matlab, eng = matlab_env
+    pos = np.array(
+        [
+            [-0.02, 0.09, -0.01],
+            [0.02, 0.08, 0.03],
+            [0.01, 0.10, -0.04],
+            [-0.03, 0.11, 0.02],
+            [0.04, 0.07, -0.02],
+            [-0.01, 0.12, 0.01],
+        ]
+    )
+    ori = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.2, 0.7, 0.68],
+            [-0.6, 0.1, 0.79],
+        ]
+    )
+    ori /= np.linalg.norm(ori, axis=1, keepdims=True)
+    pos = _center_positions(pos)
+    phi = np.arange(pos.shape[0] * 5, dtype=float).reshape(pos.shape[0], 5) / 10
+    want = eng.tSSS_opm(
+        matlab.double(phi.tolist()),
+        matlab.double(pos.tolist()),
+        matlab.double(ori.tolist()),
+        _matlab_scalar(1),
+        _matlab_scalar(1),
+        _matlab_scalar(0),
+        0.95,
+        nargout=1,
+    )
+    model = _make_model_from_geometry(pos, ori, 1, 1, 5)
+    _, _, _, _, phi_in, phi_out, phi_rec = _extract_itsss_components(model, phi)
+    assert_allclose(model["sin"], np.array(want["Sin"]), rtol=1e-10, atol=1e-10)
+    assert_allclose(model["sout"], np.array(want["Sout"]), rtol=1e-10, atol=1e-10)
+    assert_allclose(model["sn"], np.array(want["Sn"]), rtol=1e-10, atol=1e-10)
+    assert_allclose(phi_in, np.array(want["phi_in"]), rtol=1e-10, atol=1e-10)
+    assert_allclose(phi_out, np.array(want["phi_out"]), rtol=1e-10, atol=1e-10)
+    assert_allclose(phi_rec, np.array(want["phi_rec"]), rtol=1e-10, atol=1e-10)
+
+
+def test_tsss_opm_matlab_parity_temporal(matlab_env):
+    matlab, eng = matlab_env
+    pos = np.array(
+        [
+            [-0.02, 0.09, -0.01],
+            [0.02, 0.08, 0.03],
+            [0.01, 0.10, -0.04],
+            [-0.03, 0.11, 0.02],
+            [0.04, 0.07, -0.02],
+            [-0.01, 0.12, 0.01],
+        ]
+    )
+    ori = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.2, 0.7, 0.68],
+            [-0.6, 0.1, 0.79],
+        ]
+    )
+    ori /= np.linalg.norm(ori, axis=1, keepdims=True)
+    pos = _center_positions(pos)
+    times = np.linspace(0, 1, 40, endpoint=False)
+    model = _make_model_from_geometry(pos, ori, 1, 1, 5)
+    phi = (
+        model["sin"][:, [0]] * np.sin(2 * np.pi * 8 * times)[np.newaxis, :]
+        + model["sout"][:, [0]] * np.sin(2 * np.pi * 8 * times)[np.newaxis, :]
+    )
+    want = eng.tSSS_opm(
+        matlab.double(phi.tolist()),
+        matlab.double(pos.tolist()),
+        matlab.double(ori.tolist()),
+        _matlab_scalar(1),
+        _matlab_scalar(1),
+        _matlab_scalar(1),
+        0.1,
+        nargout=1,
+    )
+    _, _, _, _, phi_in, phi_out, _ = _extract_itsss_components(model, phi)
+    got, _ = _itsss_temporal_tsss(phi_in, phi_out, corr_limit=0.1)
+    assert_allclose(got, np.array(want["tSSS"]), rtol=1e-10, atol=1e-10)
