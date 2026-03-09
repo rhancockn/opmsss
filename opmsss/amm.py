@@ -902,6 +902,23 @@ def _get_amm_proj(info):
     return deepcopy(projs[0])
 
 
+def _check_no_existing_method_proj(info, prefix, name):
+    count = sum(proj["desc"].startswith(prefix) for proj in info["projs"])
+    if count:
+        raise ValueError(
+            f"raw.info['projs'] already contains {count} {name} projector(s). "
+            f"{name} can only be applied once to a raw object."
+        )
+
+
+def _require_active_method_proj(proj, name):
+    if not proj["active"]:
+        raise ValueError(
+            f"The stored {name} projector is inactive. Run the corresponding "
+            f"denoising function before applying {name} to a forward model."
+        )
+
+
 def _get_amm_operator(proj, ch_names=None):
     operator = proj["data"].get("amm_operator")
     if operator is None:
@@ -1029,11 +1046,15 @@ def adaptive_multipole_model(
     The explicit default ``origin='auto', origin_frame='meg'`` preserves the
     original behavior of fitting the spheroid origin from the selected sensors
     in device coordinates. Supplying a numeric origin instead uses the given
-    device or head coordinate frame.
+    device or head coordinate frame. When ``interpolate_bads=True``, the AMM
+    model is fit on good picked MEG channels, reconstructs picked MEG channels
+    marked bad, and clears only those reconstructed MEG channels from
+    ``raw.info['bads']``. AMM can only be applied once to a raw object.
     """
     _validate_type(raw, BaseRaw, "raw")
     raw_amm = raw.copy() if copy else raw
     raw_amm.load_data()
+    _check_no_existing_method_proj(raw_amm.info, _AMM_PROJ_PREFIX, "AMM")
     picks = _resolve_opm_picks(
         raw_amm.info,
         picks,
@@ -1080,12 +1101,13 @@ def adaptive_multipole_model(
 
 @verbose
 def apply_amm_to_forward(forward, raw, *, copy=True, verbose=None):
-    """Apply the AMM projector stored in raw info to a forward model."""
+    """Apply the stored active AMM operator to a forward model."""
     _validate_type(forward, Forward, "forward")
     _validate_type(raw, BaseRaw, "raw")
     fwd = forward.copy() if copy else forward
     raw_out = raw.copy() if copy else raw
     amm_proj = _get_amm_proj(raw_out.info)
+    _require_active_method_proj(amm_proj, "AMM")
     proj_op = _get_amm_operator(amm_proj, fwd["sol"]["row_names"])
     if proj_op is None:
         proj_op, _, _ = make_projector(

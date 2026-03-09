@@ -31,12 +31,22 @@ from opmsss.itsss import (
 
 root = Path(__file__).resolve().parents[1]
 opm_fname = root / "data" / "opm-noise_meg.fif"
+opm_bads_fname = root / "data" / "opm-noise-bads_meg.fif"
 itsss_dir = root / "docs" / "itsss"
 
 
 @pytest.fixture(scope="module")
 def opm_raw():
     raw = read_raw_fif(opm_fname, preload=False)
+    meg_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, meg=True, exclude=[])]
+    stim_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, stim=True, exclude=[])]
+    raw.pick(meg_names + stim_names[:1]).crop(0, 1).load_data()
+    return raw
+
+
+@pytest.fixture(scope="module")
+def opm_bad_raw():
+    raw = read_raw_fif(opm_bads_fname, preload=False)
     meg_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, meg=True, exclude=[])]
     stim_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, stim=True, exclude=[])]
     raw.pick(meg_names + stim_names[:1]).crop(0, 1).load_data()
@@ -194,6 +204,38 @@ def test_iterated_signal_space_separation_interpolate_bads_reconstructs_and_clea
     assert raw_sss._projector is None
 
 
+def test_iterated_signal_space_separation_interpolate_real_bads(opm_bad_raw):
+    raw_sss = iterated_signal_space_separation(
+        opm_bad_raw.copy(),
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        interpolate_bads=True,
+    )
+    assert "TS[Z]" not in raw_sss.info["bads"]
+    assert "TS[Y]" not in raw_sss.info["bads"]
+    assert "TS[X]" not in raw_sss.info["bads"]
+
+
+def test_iterated_signal_space_separation_interpolate_subset_clears_only_picked(opm_bad_raw):
+    picks = [
+        name
+        for name in opm_bad_raw.ch_names
+        if name != "TS[X]" and name in set(opm_bad_raw.ch_names[p] for p in mne.pick_types(opm_bad_raw.info, meg=True, exclude=[]))
+    ]
+    raw_sss = iterated_signal_space_separation(
+        opm_bad_raw.copy(),
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        picks=picks,
+        interpolate_bads=True,
+    )
+    assert "TS[Z]" not in raw_sss.info["bads"]
+    assert "TS[Y]" not in raw_sss.info["bads"]
+    assert "TS[X]" in raw_sss.info["bads"]
+
+
 def test_compute_proj_itsss_interpolate_bads_requires_enough_good_channels(opm_raw):
     info = opm_raw.info.copy()
     meg_names = [opm_raw.ch_names[p] for p in mne.pick_types(opm_raw.info, meg=True, exclude=[])]
@@ -234,15 +276,60 @@ def test_iterated_signal_space_separation_temporal_tsss():
     )
     raw = RawArray(data, info, verbose="error")
     spatial = iterated_signal_space_separation(
-        raw.copy(), int_order=2, ext_order=1, n_iter=2, origin=np.zeros(3), corr_limit=1.0
+        raw.copy(),
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        origin=np.zeros(3),
+        corr_limit=1.0,
+        mode="matlab",
     )
     temporal = iterated_signal_space_separation(
-        raw.copy(), int_order=2, ext_order=1, n_iter=2, origin=np.zeros(3), corr_limit=0.1
+        raw.copy(),
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        origin=np.zeros(3),
+        corr_limit=0.1,
+        mode="matlab",
     )
     coeff_spatial = pinv(model["sin"][:, :2]) @ spatial.get_data()
     coeff_temporal = pinv(model["sin"][:, :2]) @ temporal.get_data()
     assert np.linalg.norm(coeff_temporal[0]) < 0.4 * np.linalg.norm(coeff_spatial[0])
     assert_allclose(coeff_temporal[1], coeff_spatial[1], rtol=0.05, atol=1e-6)
+
+
+def test_iterated_signal_space_separation_temporal_paper_warns_and_matches_matlab():
+    base_raw = read_raw_fif(opm_fname, preload=False)
+    meg_names = [base_raw.ch_names[p] for p in mne.pick_types(base_raw.info, meg=True, exclude=[])]
+    info = pick_info(base_raw.info, mne.pick_channels(base_raw.ch_names, meg_names, ordered=True))
+    with info._unlock():
+        info["sfreq"] = 200.0
+        info["projs"] = []
+        info["bads"] = []
+    rng = np.random.RandomState(0)
+    data = rng.randn(info["nchan"], 400)
+    raw = RawArray(data, info, verbose="error")
+    with pytest.warns(RuntimeWarning, match="effective MATLAB reference"):
+        paper = iterated_signal_space_separation(
+            raw.copy(),
+            int_order=2,
+            ext_order=1,
+            n_iter=2,
+            origin=np.zeros(3),
+            corr_limit=0.1,
+            mode="paper",
+        )
+    matlab = iterated_signal_space_separation(
+        raw.copy(),
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        origin=np.zeros(3),
+        corr_limit=0.1,
+        mode="matlab",
+    )
+    assert_allclose(paper.get_data(), matlab.get_data(), atol=1e-12)
 
 
 def test_apply_itsss_to_forward_reorders_rows(opm_raw):
@@ -309,6 +396,60 @@ def test_apply_itsss_to_forward_uses_interpolated_operator(opm_raw):
     expected = _get_itsss_operator(proj, row_names)
     fwd_sss, _ = apply_itsss_to_forward(forward, raw_sss)
     assert_allclose(fwd_sss["sol"]["data"], expected @ sol)
+
+
+def test_iterated_signal_space_separation_rejects_second_application(opm_raw):
+    raw_sss = iterated_signal_space_separation(opm_raw.copy(), int_order=2, ext_order=1, n_iter=2)
+    with pytest.raises(ValueError, match="already contains 1 itSSS projector"):
+        iterated_signal_space_separation(raw_sss, int_order=2, ext_order=1, n_iter=2)
+
+
+def test_apply_itsss_to_forward_requires_active_projector(opm_raw):
+    raw = opm_raw.copy()
+    proj = compute_proj_itsss(raw.info, int_order=2, ext_order=1, n_iter=2)[0]
+    with raw.info._unlock():
+        raw.info["projs"].append(proj)
+    row_names = proj["data"]["col_names"]
+    fwd_info = mne.create_info(row_names, raw.info["sfreq"], ch_types="mag")
+    sol = np.arange(len(row_names) * 3, dtype=float).reshape(len(row_names), 3)
+    forward = Forward(
+        dict(
+            sol=dict(data=sol.copy(), row_names=row_names, nrow=sol.shape[0], ncol=sol.shape[1]),
+            _orig_sol=sol.copy(),
+            sol_grad=None,
+            _orig_sol_grad=None,
+            info=fwd_info,
+            nchan=len(row_names),
+            nsource=1,
+            source_ori=FIFF.FIFFV_MNE_FREE_ORI,
+        )
+    )
+    with pytest.raises(ValueError, match="stored itSSS projector is inactive"):
+        apply_itsss_to_forward(forward, raw)
+
+
+def test_apply_itsss_to_forward_rejects_duplicate_projectors(opm_raw):
+    raw = iterated_signal_space_separation(opm_raw.copy(), int_order=2, ext_order=1, n_iter=2)
+    proj = [proj for proj in raw.info["projs"] if proj["desc"].startswith("itSSS:")][0]
+    with raw.info._unlock():
+        raw.info["projs"].append(proj.copy())
+    row_names = proj["data"]["col_names"]
+    fwd_info = mne.create_info(row_names, raw.info["sfreq"], ch_types="mag")
+    sol = np.arange(len(row_names) * 3, dtype=float).reshape(len(row_names), 3)
+    forward = Forward(
+        dict(
+            sol=dict(data=sol.copy(), row_names=row_names, nrow=sol.shape[0], ncol=sol.shape[1]),
+            _orig_sol=sol.copy(),
+            sol_grad=None,
+            _orig_sol_grad=None,
+            info=fwd_info,
+            nchan=len(row_names),
+            nsource=1,
+            source_ori=FIFF.FIFFV_MNE_FREE_ORI,
+        )
+    )
+    with pytest.raises(ValueError, match="Expected exactly one itSSS projector"):
+        apply_itsss_to_forward(forward, raw)
 
 
 @pytest.mark.parametrize("regular", (True, False))
@@ -430,5 +571,5 @@ def test_tsss_opm_matlab_parity_temporal(matlab_env):
         nargout=1,
     )
     _, _, _, _, phi_in, phi_out, _ = _extract_itsss_components(model, phi)
-    got, _ = _itsss_temporal_tsss(phi_in, phi_out, corr_limit=0.1)
+    got, _ = _itsss_temporal_tsss(phi, phi_in, phi_out, corr_limit=0.1, mode="matlab")
     assert_allclose(got, np.array(want["tSSS"]), rtol=1e-10, atol=1e-10)

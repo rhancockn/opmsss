@@ -11,10 +11,11 @@ from mne._fiff.pick import _picks_to_idx, pick_info
 from mne._fiff.proj import Projection
 from mne.forward.forward import Forward
 from mne.io import BaseRaw
-from mne.utils import _check_option, _validate_type, logger, verbose
+from mne.utils import _check_option, _validate_type, logger, verbose, warn
 
 from .amm import (
     _check_origin,
+    _check_no_existing_method_proj,
     _get_amm_sensor_geometry,
     _get_active_projector,
     _get_active_projector_excluding,
@@ -24,6 +25,7 @@ from .amm import (
     _orth_projector_basis,
     _plm,
     _rank_and_cond,
+    _require_active_method_proj,
     _reset_selected_meg_bads,
     _resolve_opm_picks,
 )
@@ -245,22 +247,31 @@ def _extract_itsss_components(model, phi, *, good_mask=None):
     return x_norm, x, xin, xout, phi_in, phi_out, phi_rec
 
 
-def _itsss_temporal_tsss(phi_in, phi_out, *, corr_limit):
+def _itsss_temporal_tsss(phi, phi_in, phi_out, *, corr_limit, mode):
     if corr_limit >= 1.0:
         return phi_in, 0
-    o_inner = orth(phi_in.T)
+    _check_option("mode", mode, ("paper", "matlab"))
+    if mode == "paper":
+        warn(
+            "itSSS temporal extension follows the effective MATLAB reference "
+            "(inner=phi_in). The paper does not specify a distinct temporal "
+            "tSSS algorithm, and the residual-based branch does not produce a "
+            "denoised output on the sample datasets.",
+        )
+    inner = phi_in
+    o_inner = orth(inner.T)
     o_outer = orth(phi_out.T)
     if o_inner.size == 0 or o_outer.size == 0:
-        return phi_in, 0
+        return inner, 0
     _, s, z = svd(o_inner.T @ o_outer, full_matrices=False)
     mask = s > corr_limit
     if not np.any(mask):
-        return phi_in, 0
+        return inner, 0
     noise = o_outer @ z.T
     noise_vec = noise[:, mask]
-    beta = noise_vec.T @ phi_in.T
+    beta = noise_vec.T @ inner.T
     mod = noise_vec @ beta
-    return phi_in - mod.T, int(np.sum(mask))
+    return inner - mod.T, int(np.sum(mask))
 
 
 def _build_itsss_projection(info, operator, *, int_order, ext_order, n_iter, mode, origin_mode, origin_frame):
@@ -477,7 +488,15 @@ def iterated_signal_space_separation(
     copy=True,
     verbose=None,
 ):
-    """Apply spatial itSSS and optional temporal tSSS to OPM MEG data."""
+    """Apply spatial itSSS and optional temporal tSSS to OPM MEG data.
+
+    When ``interpolate_bads=True``, the itSSS model is fit on good picked MEG
+    channels, reconstructs picked MEG channels marked bad, and clears only
+    those reconstructed MEG channels from ``raw.info['bads']``. itSSS can only
+    be applied once to a raw object. The temporal extension follows the
+    effective MATLAB reference implementation (`inner=phi_in`); ``mode`` is
+    retained for compatibility and future spatial divergences.
+    """
     _validate_type(raw, BaseRaw, "raw")
     _check_option("mode", mode, ("paper", "matlab"))
     if not (0 <= corr_limit <= 1):
@@ -486,6 +505,7 @@ def iterated_signal_space_separation(
         raise ValueError("n_iter must be at least 1.")
     raw_sss = raw.copy() if copy else raw
     raw_sss.load_data()
+    _check_no_existing_method_proj(raw_sss.info, _ITSSS_PROJ_PREFIX, "itSSS")
     picks = _resolve_opm_picks(
         raw_sss.info, picks, exclude, interpolate_bads=interpolate_bads
     )
@@ -509,7 +529,13 @@ def iterated_signal_space_separation(
     projected = phi_in
     removed = 0
     if corr_limit < 1.0:
-        projected, removed = _itsss_temporal_tsss(phi_in, phi_out, corr_limit=corr_limit)
+        projected, removed = _itsss_temporal_tsss(
+            picked,
+            phi_in,
+            phi_out,
+            corr_limit=corr_limit,
+            mode=mode,
+        )
         logger.info("itSSS temporal tSSS removed %d canonical components", removed)
     else:
         logger.info("itSSS temporal tSSS disabled")
@@ -527,12 +553,13 @@ def iterated_signal_space_separation(
 
 @verbose
 def apply_itsss_to_forward(forward, raw, *, copy=True, verbose=None):
-    """Apply the stored itSSS spatial operator to a forward model."""
+    """Apply the stored active itSSS spatial operator to a forward model."""
     _validate_type(forward, Forward, "forward")
     _validate_type(raw, BaseRaw, "raw")
     fwd = forward.copy() if copy else forward
     raw_out = raw.copy() if copy else raw
     proj = _get_itsss_proj(raw_out.info)
+    _require_active_method_proj(proj, "itSSS")
     operator = _get_itsss_operator(proj, fwd["sol"]["row_names"])
     fwd["sol"]["data"] = operator @ fwd["sol"]["data"]
     fwd["_orig_sol"] = operator @ fwd["_orig_sol"]

@@ -29,6 +29,7 @@ from opmsss.amm import (
 
 root = Path(__file__).resolve().parents[1]
 opm_fname = root / "data" / "opm-noise_meg.fif"
+opm_bads_fname = root / "data" / "opm-noise-bads_meg.fif"
 spm_dir = root / "spm"
 amm_dir = root / "docs" / "amm"
 
@@ -36,6 +37,15 @@ amm_dir = root / "docs" / "amm"
 @pytest.fixture(scope="module")
 def opm_raw():
     raw = read_raw_fif(opm_fname, preload=False)
+    meg_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, meg=True, exclude=[])]
+    stim_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, stim=True, exclude=[])]
+    raw.pick(meg_names + stim_names[:1]).crop(0, 1).load_data()
+    return raw
+
+
+@pytest.fixture(scope="module")
+def opm_bad_raw():
+    raw = read_raw_fif(opm_bads_fname, preload=False)
     meg_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, meg=True, exclude=[])]
     stim_names = [raw.ch_names[p] for p in mne.pick_types(raw.info, stim=True, exclude=[])]
     raw.pick(meg_names + stim_names[:1]).crop(0, 1).load_data()
@@ -217,6 +227,36 @@ def test_adaptive_multipole_model_interpolate_bads_reconstructs_and_clears(opm_r
     assert raw_amm._projector is None
 
 
+def test_adaptive_multipole_model_interpolate_real_bads(opm_bad_raw):
+    raw_amm = adaptive_multipole_model(
+        opm_bad_raw.copy(),
+        int_order=2,
+        ext_order=1,
+        interpolate_bads=True,
+    )
+    assert "TS[Z]" not in raw_amm.info["bads"]
+    assert "TS[Y]" not in raw_amm.info["bads"]
+    assert "TS[X]" not in raw_amm.info["bads"]
+
+
+def test_adaptive_multipole_model_interpolate_subset_clears_only_picked(opm_bad_raw):
+    picks = [
+        name
+        for name in opm_bad_raw.ch_names
+        if name != "TS[X]" and name in set(opm_bad_raw.ch_names[p] for p in mne.pick_types(opm_bad_raw.info, meg=True, exclude=[]))
+    ]
+    raw_amm = adaptive_multipole_model(
+        opm_bad_raw.copy(),
+        int_order=2,
+        ext_order=1,
+        picks=picks,
+        interpolate_bads=True,
+    )
+    assert "TS[Z]" not in raw_amm.info["bads"]
+    assert "TS[Y]" not in raw_amm.info["bads"]
+    assert "TS[X]" in raw_amm.info["bads"]
+
+
 def test_compute_proj_amm_interpolate_bads_requires_enough_good_channels(opm_raw):
     info = opm_raw.info.copy()
     meg_names = [opm_raw.ch_names[p] for p in mne.pick_types(opm_raw.info, meg=True, exclude=[])]
@@ -335,6 +375,60 @@ def test_apply_amm_to_forward_uses_exact_interpolation_operator(opm_raw):
     expected = _get_amm_operator(amm_proj, row_names)
     fwd_amm, _ = apply_amm_to_forward(forward, raw_amm)
     assert_allclose(fwd_amm["sol"]["data"], expected @ sol)
+
+
+def test_adaptive_multipole_model_rejects_second_application(opm_raw):
+    raw_amm = adaptive_multipole_model(opm_raw.copy(), int_order=2, ext_order=1)
+    with pytest.raises(ValueError, match="already contains 1 AMM projector"):
+        adaptive_multipole_model(raw_amm, int_order=2, ext_order=1)
+
+
+def test_apply_amm_to_forward_requires_active_projector(opm_raw):
+    raw = opm_raw.copy()
+    proj = compute_proj_amm(raw.info, int_order=2, ext_order=1)[0]
+    with raw.info._unlock():
+        raw.info["projs"].append(proj)
+    row_names = proj["data"]["col_names"]
+    fwd_info = mne.create_info(row_names, raw.info["sfreq"], ch_types="mag")
+    sol = np.arange(len(row_names) * 3, dtype=float).reshape(len(row_names), 3)
+    forward = Forward(
+        dict(
+            sol=dict(data=sol.copy(), row_names=row_names, nrow=sol.shape[0], ncol=sol.shape[1]),
+            _orig_sol=sol.copy(),
+            sol_grad=None,
+            _orig_sol_grad=None,
+            info=fwd_info,
+            nchan=len(row_names),
+            nsource=1,
+            source_ori=FIFF.FIFFV_MNE_FREE_ORI,
+        )
+    )
+    with pytest.raises(ValueError, match="stored AMM projector is inactive"):
+        apply_amm_to_forward(forward, raw)
+
+
+def test_apply_amm_to_forward_rejects_duplicate_projectors(opm_raw):
+    raw = adaptive_multipole_model(opm_raw.copy(), int_order=2, ext_order=1)
+    proj = [proj for proj in raw.info["projs"] if proj["desc"].startswith("AMM:")][0]
+    with raw.info._unlock():
+        raw.info["projs"].append(deepcopy(proj))
+    row_names = proj["data"]["col_names"]
+    fwd_info = mne.create_info(row_names, raw.info["sfreq"], ch_types="mag")
+    sol = np.arange(len(row_names) * 3, dtype=float).reshape(len(row_names), 3)
+    forward = Forward(
+        dict(
+            sol=dict(data=sol.copy(), row_names=row_names, nrow=sol.shape[0], ncol=sol.shape[1]),
+            _orig_sol=sol.copy(),
+            sol_grad=None,
+            _orig_sol_grad=None,
+            info=fwd_info,
+            nchan=len(row_names),
+            nsource=1,
+            source_ori=FIFF.FIFFV_MNE_FREE_ORI,
+        )
+    )
+    with pytest.raises(ValueError, match="Expected exactly one AMM projector"):
+        apply_amm_to_forward(forward, raw)
 
 
 def test_spm_slm_matlab_parity(matlab_env):
