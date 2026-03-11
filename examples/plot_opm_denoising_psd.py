@@ -56,21 +56,23 @@ def _apply_hfc(raw: mne.io.BaseRaw) -> mne.io.BaseRaw:
 
 
 def _apply_amm(raw: mne.io.BaseRaw, *, temporal: bool) -> mne.io.BaseRaw:
-    return adaptive_multipole_model(
+    raw_amm, _ = adaptive_multipole_model(
         raw.copy(),
         corr_limit=TEMPORAL_CORR_LIMIT if temporal else 1.0,
         interpolate_bads=bool(raw.info["bads"]),
         **AMM_KWARGS,
     )
+    return raw_amm
 
 
 def _apply_itsss(raw: mne.io.BaseRaw, *, temporal: bool) -> mne.io.BaseRaw:
-    return iterated_signal_space_separation(
+    raw_sss, _ = iterated_signal_space_separation(
         raw.copy(),
         corr_limit=TEMPORAL_CORR_LIMIT if temporal else 1.0,
         interpolate_bads=bool(raw.info["bads"]),
         **ITSSS_KWARGS,
     )
+    return raw_sss
 
 
 def _mean_psd_db(raw: mne.io.BaseRaw) -> tuple[np.ndarray, np.ndarray]:

@@ -1,36 +1,29 @@
 # Authors: The OpenAI Codex agent and contributors.
 # License: BSD-3-Clause
 
-from copy import deepcopy
 from math import factorial
 
 import numpy as np
 from scipy.linalg import orth, pinv, svd
 
 from mne._fiff.pick import _picks_to_idx, pick_info
-from mne._fiff.proj import Projection
 from mne.forward.forward import Forward
 from mne.io import BaseRaw
 from mne.utils import _check_option, _validate_type, logger, verbose, warn
 
+from ._description import _check_no_opmsss_method, _mark_opmsss_method
 from .amm import (
     _check_origin,
-    _check_no_existing_method_proj,
     _get_amm_sensor_geometry,
-    _get_active_projector,
-    _get_active_projector_excluding,
     _good_mask_from_bads,
     _log_reconstructed_meg_bads,
     _normalize_origin_frame,
-    _orth_projector_basis,
     _plm,
     _rank_and_cond,
-    _require_active_method_proj,
     _reset_selected_meg_bads,
     _resolve_opm_picks,
 )
-
-_ITSSS_PROJ_PREFIX = "itSSS:"
+from .projector import OPMSSSProjector
 
 
 def _safe_norms(data):
@@ -274,49 +267,11 @@ def _itsss_temporal_tsss(phi, phi_in, phi_out, *, corr_limit, mode):
     return inner - mod.T, int(np.sum(mask))
 
 
-def _build_itsss_projection(info, operator, *, int_order, ext_order, n_iter, mode, origin_mode, origin_frame):
-    basis = _orth_projector_basis(operator)
-    proj_data = dict(
-        col_names=info["ch_names"],
-        row_names=None,
-        data=basis,
-        ncol=info["nchan"],
-        nrow=basis.shape[0],
-        itsss_operator=operator.copy(),
-    )
-    return Projection(
-        active=False,
-        data=proj_data,
-        desc=(
-            f"{_ITSSS_PROJ_PREFIX} int={int_order} ext={ext_order} n_iter={n_iter} "
-            f"mode={mode} origin={origin_mode} frame={origin_frame}"
-        ),
-    )
-
-
-def _get_itsss_proj(info):
-    projs = [proj for proj in info["projs"] if proj["desc"].startswith(_ITSSS_PROJ_PREFIX)]
-    if len(projs) != 1:
-        raise ValueError(
-            "Expected exactly one itSSS projector in info['projs'], "
-            f"found {len(projs)}."
-        )
-    return deepcopy(projs[0])
-
-
-def _get_itsss_operator(proj, ch_names=None):
-    operator = np.array(proj["data"].get("itsss_operator"), float)
-    proj_names = proj["data"]["col_names"]
-    if operator.shape != (len(proj_names), len(proj_names)):
-        raise ValueError("Stored itSSS operator shape does not match projector channel names.")
-    if ch_names is None or proj_names == list(ch_names):
-        return operator
-    name_to_idx = {name: idx for idx, name in enumerate(proj_names)}
-    try:
-        order = [name_to_idx[name] for name in ch_names]
-    except KeyError as exc:
-        raise ValueError(f"Channel {exc.args[0]!r} missing from stored itSSS operator.") from exc
-    return operator[np.ix_(order, order)]
+def _get_itsss_operator(projector, ch_names=None):
+    _validate_type(projector, OPMSSSProjector, "projector")
+    if projector.method != "itsss":
+        raise ValueError(f"Expected an itSSS projector, got {projector.method!r}.")
+    return projector.reordered(projector.ch_names if ch_names is None else ch_names)
 
 def _compute_itsss_model(
     info,
@@ -328,6 +283,7 @@ def _compute_itsss_model(
     origin="auto",
     origin_frame="meg",
     interpolate_bads=False,
+    good_mask=None,
 ):
     _check_option("mode", mode, ("paper", "matlab"))
     if int_order < ext_order:
@@ -337,7 +293,14 @@ def _compute_itsss_model(
     origin_frame = _normalize_origin_frame(origin_frame)
     pos, ori = _get_amm_sensor_geometry(info, coord_frame=origin_frame)
     origin, origin_mode, origin_frame = _as_origin(origin, origin_frame, pos=pos)
-    good_mask = _good_mask_from_bads(info)
+    if good_mask is None:
+        good_mask = _good_mask_from_bads(info)
+    else:
+        good_mask = np.asarray(good_mask, bool)
+        if good_mask.shape != (info["nchan"],):
+            raise ValueError(
+                "good_mask must match the picked channel count when provided."
+            )
     if interpolate_bads and not np.any(good_mask):
         raise ValueError("All picked MEG channels are marked bad; cannot fit harmonics.")
     n_dims = (int_order + 1) ** 2 + (ext_order + 1) ** 2 - 2
@@ -404,7 +367,7 @@ def _compute_itsss_model(
     )
 
 
-def _make_itsss_projection(
+def _make_itsss_projector(
     info,
     *,
     int_order,
@@ -425,17 +388,24 @@ def _make_itsss_projection(
         origin_frame=origin_frame,
         interpolate_bads=interpolate_bads,
     )
-    proj = _build_itsss_projection(
-        info,
-        model["projector"],
-        int_order=int_order,
-        ext_order=ext_order,
-        n_iter=n_iter,
-        mode=mode,
-        origin_mode=model["origin_mode"],
-        origin_frame=model["origin_frame"],
+    params = dict(
+        int_order=int(int_order),
+        ext_order=int(ext_order),
+        n_iter=int(n_iter),
+        mode=str(mode),
+        origin=np.asarray(model["origin"], float).tolist(),
+        origin_mode=str(model["origin_mode"]),
+        origin_frame=str(model["origin_frame"]),
+        interpolate_bads=bool(model["interpolate_bads"]),
+        good_mask=np.asarray(model["good_mask"], bool).tolist(),
     )
-    return proj, model
+    projector = OPMSSSProjector(
+        method="itsss",
+        operator=model["projector"],
+        ch_names=tuple(info["ch_names"]),
+        params=params,
+    )
+    return projector, model
 
 
 @verbose
@@ -453,12 +423,12 @@ def compute_proj_itsss(
     interpolate_bads=False,
     verbose=None,
 ):
-    """Generate the spatial itSSS projector metadata for OPM MEG data."""
+    """Generate the spatial itSSS projector for OPM MEG data."""
     picks = _resolve_opm_picks(
         info, picks, exclude, interpolate_bads=interpolate_bads
     )
     info = pick_info(info, picks)
-    proj, _ = _make_itsss_projection(
+    projector, _ = _make_itsss_projector(
         info,
         int_order=int_order,
         ext_order=ext_order,
@@ -468,7 +438,7 @@ def compute_proj_itsss(
         origin_frame=origin_frame,
         interpolate_bads=interpolate_bads,
     )
-    return [proj]
+    return projector
 
 
 @verbose
@@ -503,14 +473,14 @@ def iterated_signal_space_separation(
         raise ValueError("corr_limit must be between 0 and 1.")
     if n_iter < 1:
         raise ValueError("n_iter must be at least 1.")
+    _check_no_opmsss_method(raw.info, "itsss")
     raw_sss = raw.copy() if copy else raw
     raw_sss.load_data()
-    _check_no_existing_method_proj(raw_sss.info, _ITSSS_PROJ_PREFIX, "itSSS")
     picks = _resolve_opm_picks(
         raw_sss.info, picks, exclude, interpolate_bads=interpolate_bads
     )
     info = pick_info(raw_sss.info, picks)
-    proj, model = _make_itsss_projection(
+    projector, model = _make_itsss_projector(
         info,
         int_order=int_order,
         ext_order=ext_order,
@@ -540,38 +510,22 @@ def iterated_signal_space_separation(
     else:
         logger.info("itSSS temporal tSSS disabled")
     raw_sss._data[picks] = projected
-    proj["active"] = True
     with raw_sss.info._unlock():
-        raw_sss.info["projs"].append(proj)
         if interpolate_bads:
             _reset_selected_meg_bads(raw_sss.info, info["ch_names"])
-    # The exact itSSS spatial operator is oblique, so keep it in projection
-    # metadata and avoid asking MNE to reconstruct it as orthogonal SSP.
-    raw_sss._projector = _get_active_projector_excluding(raw_sss.info, _ITSSS_PROJ_PREFIX)
-    return raw_sss
+        _mark_opmsss_method(raw_sss.info, "itsss")
+    raw_sss._projector = None
+    return raw_sss, projector
 
 
 @verbose
-def apply_itsss_to_forward(forward, raw, *, copy=True, verbose=None):
-    """Apply the stored active itSSS spatial operator to a forward model."""
+def apply_itsss_to_forward(forward, projector, *, copy=True, verbose=None):
+    """Apply an itSSS spatial operator to a forward model."""
     _validate_type(forward, Forward, "forward")
-    _validate_type(raw, BaseRaw, "raw")
-    fwd = forward.copy() if copy else forward
-    raw_out = raw.copy() if copy else raw
-    proj = _get_itsss_proj(raw_out.info)
-    _require_active_method_proj(proj, "itSSS")
-    operator = _get_itsss_operator(proj, fwd["sol"]["row_names"])
-    fwd["sol"]["data"] = operator @ fwd["sol"]["data"]
-    fwd["_orig_sol"] = operator @ fwd["_orig_sol"]
-    if fwd["sol_grad"] is not None:
-        fwd["sol_grad"]["data"] = operator @ fwd["sol_grad"]["data"]
-        fwd["_orig_sol_grad"] = operator @ fwd["_orig_sol_grad"]
-    with raw_out.info._unlock():
-        raw_out.info["projs"] = [
-            item for item in raw_out.info["projs"] if not item["desc"].startswith(_ITSSS_PROJ_PREFIX)
-        ]
-    raw_out._projector = _get_active_projector(raw_out.info)
-    return fwd, raw_out
+    _validate_type(projector, OPMSSSProjector, "projector")
+    if projector.method != "itsss":
+        raise ValueError(f"Expected an itSSS projector, got {projector.method!r}.")
+    return projector.apply_to_forward(forward, copy=copy)
 
 
 __all__ = (
