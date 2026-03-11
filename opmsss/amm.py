@@ -1,7 +1,6 @@
 # Authors: The OpenAI Codex agent and contributors.
 # License: BSD-3-Clause
 
-from copy import deepcopy
 from math import factorial, lgamma
 
 import numpy as np
@@ -10,13 +9,14 @@ from scipy.linalg import orth, pinv, svd
 import mne
 from mne._fiff.constants import FIFF
 from mne._fiff.pick import _picks_to_idx, pick_info
-from mne._fiff.proj import Projection, make_projector
 from mne.forward.forward import Forward
 from mne.io import BaseRaw
 from mne.transforms import Transform, apply_trans, invert_transform
 from mne.utils import _check_option, _validate_type, logger, verbose, warn
 
-_AMM_PROJ_PREFIX = "AMM:"
+from ._description import _check_no_opmsss_method, _mark_opmsss_method
+from .projector import OPMSSSProjector
+
 _AMM_SUPPORTED_COILS = (
     FIFF.FIFFV_COIL_QUSPIN_ZFOPM_MAG,
     FIFF.FIFFV_COIL_QUSPIN_ZFOPM_MAG2,
@@ -79,6 +79,17 @@ def _fit_full_operator(basis, good_mask):
         raise ValueError("All picked MEG channels are marked bad; cannot fit harmonics.")
     selector = _selector_from_mask(good_mask)
     return basis @ pinv(basis[good_mask]) @ selector
+
+
+def _pick_info_by_names(info, ch_names):
+    name_to_idx = {name: idx for idx, name in enumerate(info["ch_names"])}
+    try:
+        picks = [name_to_idx[name] for name in ch_names]
+    except KeyError as exc:
+        raise ValueError(
+            f"Channel {exc.args[0]!r} missing from info needed to reconstruct the operator."
+        ) from exc
+    return pick_info(info, picks)
 
 
 def _orth_projector_basis(operator):
@@ -513,6 +524,7 @@ def _spheroid_fit(xyz, axis):
 def _fit_amm_spheroid(pos, ori):
     v = pos.copy()
     n = ori.copy()
+    rot = np.eye(3)
     fits = []
     is_prolate = []
     for axis in (1, 2, 3):
@@ -564,7 +576,7 @@ def _fit_amm_spheroid(pos, ori):
             count = new_count
         else:
             break
-    return dict(position=v, orientation=n, origin=origin, radii=radii)
+    return dict(position=v, orientation=n, origin=origin, radii=radii, rotation=rot)
 
 
 def _normalize_origin_frame(origin_frame):
@@ -602,6 +614,7 @@ def _fit_centered_spheroid(pos, axis):
 def _fit_amm_spheroid_with_origin(pos, ori, origin):
     v = pos.copy() - np.asarray(origin, float)[np.newaxis, :]
     n = ori.copy()
+    rot = np.eye(3)
     fits = []
     is_prolate = []
     radii_opts = []
@@ -648,7 +661,7 @@ def _fit_amm_spheroid_with_origin(pos, ori, origin):
             count = new_count
         else:
             break
-    return dict(position=v, orientation=n, origin=np.zeros(3), radii=radii)
+    return dict(position=v, orientation=n, origin=np.zeros(3), radii=radii, rotation=rot)
 
 
 def _get_amm_sensor_geometry(info, *, coord_frame="meg"):
@@ -756,13 +769,21 @@ def _compute_amm_model(
     origin="auto",
     origin_frame="meg",
     interpolate_bads=False,
+    good_mask=None,
 ):
     _check_option("mode", mode, ("paper", "matlab"))
     origin = _check_origin(origin)
     origin_frame = _normalize_origin_frame(origin_frame)
     fit_frame = "meg" if isinstance(origin, str) else origin_frame
     pos, ori = _get_amm_sensor_geometry(info, coord_frame=fit_frame)
-    good_mask = _good_mask_from_bads(info)
+    if good_mask is None:
+        good_mask = _good_mask_from_bads(info)
+    else:
+        good_mask = np.asarray(good_mask, bool)
+        if good_mask.shape != (info["nchan"],):
+            raise ValueError(
+                "good_mask must match the picked channel count when provided."
+            )
     if interpolate_bads and not np.any(good_mask):
         raise ValueError("All picked MEG channels are marked bad; cannot fit harmonics.")
     if isinstance(origin, str):
@@ -777,6 +798,43 @@ def _compute_amm_model(
     n = spheroid["orientation"]
     a = float(np.max(spheroid["radii"]))
     b = float(np.min(spheroid["radii"]))
+    return _amm_model_from_spheroid(
+        info,
+        v,
+        n,
+        a,
+        b,
+        fit_origin=fit_origin,
+        fit_frame=fit_frame,
+        fit_mode=fit_mode,
+        spheroid=spheroid,
+        int_order=int_order,
+        ext_order=ext_order,
+        reducerank=reducerank,
+        mode=mode,
+        interpolate_bads=interpolate_bads,
+        good_mask=good_mask,
+    )
+
+
+def _amm_model_from_spheroid(
+    info,
+    v,
+    n,
+    a,
+    b,
+    *,
+    fit_origin,
+    fit_frame,
+    fit_mode,
+    spheroid,
+    int_order,
+    ext_order,
+    reducerank,
+    mode,
+    interpolate_bads,
+    good_mask,
+):
     external = _spm_epharm(v, n, a, b, ext_order)
     internal = _spm_ipharm(v, n, a, b, int_order, mode=mode)
     internal = _reduce_internal_basis(internal, reducerank)
@@ -831,7 +889,7 @@ def _compute_amm_model(
     )
 
 
-def _make_amm_projection(
+def _make_amm_projector(
     info,
     *,
     int_order,
@@ -852,89 +910,26 @@ def _make_amm_projection(
         origin_frame=origin_frame,
         interpolate_bads=interpolate_bads,
     )
-    data = model["rejected_basis"]
-    proj_data = dict(
-        col_names=info["ch_names"],
-        row_names=None,
-        data=data,
-        ncol=info["nchan"],
-        nrow=data.shape[0],
+    params = dict(
+        int_order=int(int_order),
+        ext_order=int(ext_order),
+        reducerank=reducerank,
+        mode=str(mode),
+        origin=np.asarray(model["fit_origin"], float).tolist(),
+        origin_frame=str(model["fit_frame"]),
+        origin_mode=str(model["fit_mode"]),
+        rotation=np.asarray(model["spheroid"]["rotation"], float).tolist(),
+        radii=np.asarray(model["spheroid"]["radii"], float).tolist(),
+        interpolate_bads=bool(model["interpolate_bads"]),
+        good_mask=np.asarray(model["good_mask"], bool).tolist(),
     )
-    if model["interpolate_bads"]:
-        proj_data["amm_operator"] = model["exact_operator"].copy()
-    proj = Projection(
-        active=False,
-        data=proj_data,
-        desc=(
-            f"{_AMM_PROJ_PREFIX} int={int_order} ext={ext_order} mode={mode} "
-            f"origin={model['fit_mode']} frame={model['fit_frame']}"
-        ),
+    projector = OPMSSSProjector(
+        method="amm",
+        operator=model["exact_operator"],
+        ch_names=tuple(info["ch_names"]),
+        params=params,
     )
-    return proj, model
-
-
-def _get_active_projector(info):
-    projs = [deepcopy(proj) for proj in info["projs"] if proj["active"]]
-    if not projs:
-        return None
-    return make_projector(projs, info["ch_names"], bads=info["bads"], include_active=True)[0]
-
-
-def _get_active_projector_excluding(info, prefix):
-    projs = [
-        deepcopy(proj)
-        for proj in info["projs"]
-        if proj["active"] and not proj["desc"].startswith(prefix)
-    ]
-    if not projs:
-        return None
-    info_like = dict(ch_names=info["ch_names"], bads=info["bads"], projs=projs)
-    return _get_active_projector(info_like)
-
-
-def _get_amm_proj(info):
-    projs = [proj for proj in info["projs"] if proj["desc"].startswith(_AMM_PROJ_PREFIX)]
-    if len(projs) != 1:
-        raise ValueError(
-            "Expected exactly one AMM projector in info['projs'], "
-            f"found {len(projs)}."
-        )
-    return deepcopy(projs[0])
-
-
-def _check_no_existing_method_proj(info, prefix, name):
-    count = sum(proj["desc"].startswith(prefix) for proj in info["projs"])
-    if count:
-        raise ValueError(
-            f"raw.info['projs'] already contains {count} {name} projector(s). "
-            f"{name} can only be applied once to a raw object."
-        )
-
-
-def _require_active_method_proj(proj, name):
-    if not proj["active"]:
-        raise ValueError(
-            f"The stored {name} projector is inactive. Run the corresponding "
-            f"denoising function before applying {name} to a forward model."
-        )
-
-
-def _get_amm_operator(proj, ch_names=None):
-    operator = proj["data"].get("amm_operator")
-    if operator is None:
-        return None
-    operator = np.array(operator, float)
-    proj_names = proj["data"]["col_names"]
-    if operator.shape != (len(proj_names), len(proj_names)):
-        raise ValueError("Stored AMM operator shape does not match projector channel names.")
-    if ch_names is None or list(ch_names) == proj_names:
-        return operator
-    name_to_idx = {name: idx for idx, name in enumerate(proj_names)}
-    try:
-        order = [name_to_idx[name] for name in ch_names]
-    except KeyError as exc:
-        raise ValueError(f"Channel {exc.args[0]!r} missing from stored AMM operator.") from exc
-    return operator[np.ix_(order, order)]
+    return projector, model
 
 
 def _run_temporal_cca(data, projector, external_projector, *, corr_limit, window_samp):
@@ -1010,7 +1005,7 @@ def compute_proj_amm(
         info, picks, exclude, interpolate_bads=interpolate_bads
     )
     info = pick_info(info, picks)
-    proj, _ = _make_amm_projection(
+    projector, _ = _make_amm_projector(
         info,
         int_order=int_order,
         ext_order=ext_order,
@@ -1020,7 +1015,7 @@ def compute_proj_amm(
         origin_frame=origin_frame,
         interpolate_bads=interpolate_bads,
     )
-    return [proj]
+    return projector
 
 
 @verbose
@@ -1052,9 +1047,9 @@ def adaptive_multipole_model(
     ``raw.info['bads']``. AMM can only be applied once to a raw object.
     """
     _validate_type(raw, BaseRaw, "raw")
+    _check_no_opmsss_method(raw.info, "amm")
     raw_amm = raw.copy() if copy else raw
     raw_amm.load_data()
-    _check_no_existing_method_proj(raw_amm.info, _AMM_PROJ_PREFIX, "AMM")
     picks = _resolve_opm_picks(
         raw_amm.info,
         picks,
@@ -1062,7 +1057,7 @@ def adaptive_multipole_model(
         interpolate_bads=interpolate_bads,
     )
     info = pick_info(raw_amm.info, picks)
-    proj, model = _make_amm_projection(
+    projector, model = _make_amm_projector(
         info,
         int_order=int_order,
         ext_order=ext_order,
@@ -1087,48 +1082,22 @@ def adaptive_multipole_model(
     else:
         logger.info("AMM temporal CCA disabled")
     raw_amm._data[picks] = projected
-    proj["active"] = True
     with raw_amm.info._unlock():
-        raw_amm.info["projs"].append(proj)
         if interpolate_bads:
             _reset_selected_meg_bads(raw_amm.info, info["ch_names"])
-    if interpolate_bads:
-        raw_amm._projector = _get_active_projector_excluding(raw_amm.info, _AMM_PROJ_PREFIX)
-    else:
-        raw_amm._projector = _get_active_projector(raw_amm.info)
-    return raw_amm
+        _mark_opmsss_method(raw_amm.info, "amm")
+    raw_amm._projector = None
+    return raw_amm, projector
 
 
 @verbose
-def apply_amm_to_forward(forward, raw, *, copy=True, verbose=None):
-    """Apply the stored active AMM operator to a forward model."""
+def apply_amm_to_forward(forward, projector, *, copy=True, verbose=None):
+    """Apply an AMM projector to a forward model."""
     _validate_type(forward, Forward, "forward")
-    _validate_type(raw, BaseRaw, "raw")
-    fwd = forward.copy() if copy else forward
-    raw_out = raw.copy() if copy else raw
-    amm_proj = _get_amm_proj(raw_out.info)
-    _require_active_method_proj(amm_proj, "AMM")
-    proj_op = _get_amm_operator(amm_proj, fwd["sol"]["row_names"])
-    if proj_op is None:
-        proj_op, _, _ = make_projector(
-            [amm_proj],
-            fwd["sol"]["row_names"],
-            bads=fwd["info"]["bads"],
-            include_active=True,
-        )
-    fwd["sol"]["data"] = proj_op @ fwd["sol"]["data"]
-    fwd["_orig_sol"] = proj_op @ fwd["_orig_sol"]
-    if fwd["sol_grad"] is not None:
-        fwd["sol_grad"]["data"] = proj_op @ fwd["sol_grad"]["data"]
-        fwd["_orig_sol_grad"] = proj_op @ fwd["_orig_sol_grad"]
-    with raw_out.info._unlock():
-        raw_out.info["projs"] = [
-            proj
-            for proj in raw_out.info["projs"]
-            if not proj["desc"].startswith(_AMM_PROJ_PREFIX)
-        ]
-    raw_out._projector = _get_active_projector(raw_out.info)
-    return fwd, raw_out
+    _validate_type(projector, OPMSSSProjector, "projector")
+    if projector.method != "amm":
+        raise ValueError(f"Expected an AMM projector, got {projector.method!r}.")
+    return projector.apply_to_forward(forward, copy=copy)
 
 
 __all__ = (
