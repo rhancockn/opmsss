@@ -10,6 +10,8 @@ from numpy.testing import assert_allclose
 from scipy.linalg import pinv
 
 import mne
+from mne.bem import fit_sphere_to_headshape
+from mne.channels import make_dig_montage
 from mne._fiff.constants import FIFF
 from mne._fiff.pick import pick_info
 from mne.forward.forward import Forward
@@ -24,6 +26,7 @@ from opmsss import (
     iterated_signal_space_separation,
     read_opmsss_projector,
 )
+from opmsss._description import _get_opmsss_metadata
 from opmsss.amm import _get_amm_sensor_geometry
 from opmsss.itsss import (
     _compute_itsss_model,
@@ -130,6 +133,42 @@ def _sample_itsss_inputs(raw):
     return meg_info, data, centered, ori, centroid
 
 
+def _add_headshape_points(info, *, center, radius):
+    phi = np.linspace(0.0, 2.0 * np.pi, 12, endpoint=False)
+    theta = np.linspace(0.35 * np.pi, 0.75 * np.pi, 12)
+    hsp = np.array(
+        [
+            center
+            + radius
+            * np.array(
+                [
+                    np.sin(tt) * np.cos(pp),
+                    np.sin(tt) * np.sin(pp),
+                    np.cos(tt),
+                ]
+            )
+            for pp, tt in zip(phi, theta)
+        ],
+        float,
+    )
+    montage = make_dig_montage(
+        nasion=center + np.array([0.0, radius, 0.0]),
+        lpa=center + np.array([-radius, 0.0, 0.0]),
+        rpa=center + np.array([radius, 0.0, 0.0]),
+        hsp=hsp,
+        coord_frame="head",
+    )
+    with info._unlock():
+        info["dig"] = montage.dig
+    return info
+
+
+def _get_single_opmsss_meta(info, method):
+    metas = [meta for meta in _get_opmsss_metadata(info) if meta.get("method") == method]
+    assert len(metas) == 1
+    return metas[0]
+
+
 def _make_model_from_geometry(pos, ori, int_order, ext_order, n_iter):
     sin = _itsss_vslm(pos, ori, int_order, regular=False, origin=np.zeros(3))
     sout = _itsss_vslm(pos, ori, ext_order, regular=True, origin=np.zeros(3))
@@ -208,11 +247,77 @@ def test_compute_proj_itsss_fixed_origin_meg_head_equivalence(opm_raw):
     assert_allclose(_get_itsss_operator(proj_meg), _get_itsss_operator(proj_head), atol=1e-10)
 
 
+def test_compute_proj_itsss_auto_head_uses_headshape_fit(opm_raw):
+    meg_picks = mne.pick_types(opm_raw.info, meg=True, exclude=[])
+    info = pick_info(opm_raw.info, meg_picks)
+    info = _add_headshape_points(
+        info,
+        center=np.array([0.01, -0.015, 0.04]),
+        radius=0.09,
+    )
+    _, origin_head, _ = fit_sphere_to_headshape(info, units="m", verbose=False)
+    projector = compute_proj_itsss(
+        info,
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        origin="auto",
+        origin_frame="head",
+    )
+    assert projector.params["origin_mode"] == "auto"
+    assert projector.params["origin_frame"] == "head"
+    assert_allclose(projector.params["origin"], origin_head, atol=1e-6)
+
+
+def test_iterated_signal_space_separation_auto_head_uses_headshape_fit(opm_raw):
+    raw = opm_raw.copy()
+    meg_picks = mne.pick_types(raw.info, meg=True, exclude=[])
+    info = pick_info(raw.info, meg_picks)
+    info = _add_headshape_points(
+        info,
+        center=np.array([0.005, -0.01, 0.035]),
+        radius=0.085,
+    )
+    with raw.info._unlock():
+        raw.info["dig"] = info["dig"]
+    _, origin_head, _ = fit_sphere_to_headshape(raw.info, units="m", verbose=False)
+    _, projector = iterated_signal_space_separation(
+        raw,
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        origin="auto",
+        origin_frame="head",
+    )
+    assert_allclose(projector.params["origin"], origin_head, atol=1e-6)
+
+
+def test_compute_proj_itsss_auto_head_requires_headshape(opm_raw):
+    info = pick_info(opm_raw.info, mne.pick_types(opm_raw.info, meg=True, exclude=[]))
+    with info._unlock():
+        info["dig"] = None
+    with pytest.raises((ValueError, RuntimeError), match="at least 4|digitization"):
+        compute_proj_itsss(
+            info,
+            int_order=2,
+            ext_order=1,
+            n_iter=2,
+            origin="auto",
+            origin_frame="head",
+        )
+
+
 def test_iterated_signal_space_separation_projects_meg_only(opm_raw):
     raw = opm_raw.copy()
     meg_picks = mne.pick_types(raw.info, meg=True, exclude=[])
     stim_picks = mne.pick_types(raw.info, stim=True, exclude=[])
     projector = compute_proj_itsss(raw.info, int_order=2, ext_order=1, n_iter=2)
+    model = _compute_itsss_model(
+        pick_info(raw.info, meg_picks),
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+    )
     want_meg = projector.operator @ raw.get_data(picks=meg_picks)
     want_stim = raw.get_data(picks=stim_picks)
     with catch_logging(verbose=True) as log:
@@ -225,8 +330,53 @@ def test_iterated_signal_space_separation_projects_meg_only(opm_raw):
     assert returned.method == "itsss"
     assert_allclose(raw_sss.get_data(picks=meg_picks), want_meg, atol=1e-12)
     assert_allclose(raw_sss.get_data(picks=stim_picks), want_stim, atol=0.0)
-    assert "opmsss:itsss" in str(raw_sss.info["description"])
+    meta = _get_single_opmsss_meta(raw_sss.info, "itsss")
+    assert meta["rank"] == model["projector_rank"]
+    assert_allclose(meta["condition"], model["projector_condition"])
+    assert meta["temporal_tsss"] is False
+    assert meta["int_order"] == 2
+    assert meta["ext_order"] == 1
     assert raw_sss._projector is None
+
+
+def test_iterated_signal_space_separation_description_preserves_user_text(opm_raw):
+    raw = opm_raw.copy()
+    with raw.info._unlock():
+        raw.info["description"] = "user-note"
+    raw_sss, _ = iterated_signal_space_separation(raw, int_order=2, ext_order=1, n_iter=2)
+    assert "user-note" in str(raw_sss.info["description"])
+    meta = _get_single_opmsss_meta(raw_sss.info, "itsss")
+    assert meta["method"] == "itsss"
+
+
+def test_iterated_signal_space_separation_description_roundtrip(tmp_path, opm_raw):
+    raw_sss, _ = iterated_signal_space_separation(
+        opm_raw.copy(),
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+    )
+    fname = tmp_path / "itsss-raw.fif"
+    raw_sss.save(fname, overwrite=True)
+    reloaded = read_raw_fif(fname, preload=True)
+    meta = _get_single_opmsss_meta(reloaded.info, "itsss")
+    assert meta["rank"] > 0
+    assert np.isfinite(meta["condition"])
+    with pytest.raises(ValueError, match="already been applied"):
+        iterated_signal_space_separation(reloaded, int_order=2, ext_order=1, n_iter=2)
+
+
+def test_iterated_signal_space_separation_temporal_metadata(opm_raw):
+    raw_sss, _ = iterated_signal_space_separation(
+        opm_raw.copy(),
+        int_order=2,
+        ext_order=1,
+        n_iter=2,
+        corr_limit=0.95,
+    )
+    meta = _get_single_opmsss_meta(raw_sss.info, "itsss")
+    assert meta["temporal_tsss"] is True
+    assert meta["corr_limit"] == pytest.approx(0.95)
 
 
 def test_iterated_signal_space_separation_interpolate_bads_reconstructs_and_clears(opm_raw):
@@ -422,6 +572,19 @@ def test_iterated_signal_space_separation_rejects_reapplication(opm_raw):
     raw_sss, _ = iterated_signal_space_separation(opm_raw.copy(), int_order=2, ext_order=1, n_iter=2)
     with pytest.raises(ValueError, match="already been applied"):
         iterated_signal_space_separation(raw_sss, int_order=2, ext_order=1, n_iter=2)
+
+
+def test_iterated_signal_space_separation_legacy_and_malformed_description_tags(opm_raw):
+    raw_legacy = opm_raw.copy()
+    with raw_legacy.info._unlock():
+        raw_legacy.info["description"] = "note || opmsss:itsss"
+    with pytest.raises(ValueError, match="already been applied"):
+        iterated_signal_space_separation(raw_legacy, int_order=2, ext_order=1, n_iter=2)
+    raw_bad = opm_raw.copy()
+    with raw_bad.info._unlock():
+        raw_bad.info["description"] = "opmsss:{bad-json"
+    with pytest.raises(ValueError, match="OPM-SSS processing metadata"):
+        iterated_signal_space_separation(raw_bad, int_order=2, ext_order=1, n_iter=2)
 
 
 @pytest.mark.parametrize("regular", (True, False))

@@ -11,7 +11,7 @@ from mne.forward.forward import Forward
 from mne.io import BaseRaw
 from mne.utils import _check_option, _validate_type, logger, verbose, warn
 
-from ._description import _check_no_opmsss_method, _mark_opmsss_method
+from ._description import _check_no_opmsss_method, _set_opmsss_metadata
 from .amm import (
     _check_origin,
     _get_amm_sensor_geometry,
@@ -20,6 +20,7 @@ from .amm import (
     _normalize_origin_frame,
     _plm,
     _rank_and_cond,
+    _resolve_auto_origin,
     _reset_selected_meg_bads,
     _resolve_opm_picks,
 )
@@ -32,13 +33,14 @@ def _safe_norms(data):
     return norms
 
 
-def _as_origin(origin, origin_frame, pos=None):
+def _as_origin(origin, origin_frame, *, info, pos=None):
     origin = _check_origin(origin)
     origin_frame = _normalize_origin_frame(origin_frame)
     if isinstance(origin, str):
         if pos is None:
             raise ValueError("pos must be provided when origin='auto'.")
-        return np.mean(np.asarray(pos, float), axis=0), "auto", origin_frame
+        auto_origin, _ = _resolve_auto_origin(info, origin_frame, pos)
+        return auto_origin, "auto", origin_frame
     return np.asarray(origin, float), "fixed", origin_frame
 
 
@@ -292,7 +294,7 @@ def _compute_itsss_model(
         raise ValueError("n_iter must be at least 1.")
     origin_frame = _normalize_origin_frame(origin_frame)
     pos, ori = _get_amm_sensor_geometry(info, coord_frame=origin_frame)
-    origin, origin_mode, origin_frame = _as_origin(origin, origin_frame, pos=pos)
+    origin, origin_mode, origin_frame = _as_origin(origin, origin_frame, info=info, pos=pos)
     if good_mask is None:
         good_mask = _good_mask_from_bads(info)
     else:
@@ -423,7 +425,12 @@ def compute_proj_itsss(
     interpolate_bads=False,
     verbose=None,
 ):
-    """Generate the spatial itSSS projector for OPM MEG data."""
+    """Generate the spatial itSSS projector for OPM MEG data.
+
+    ``origin='auto', origin_frame='meg'`` uses the selected sensor centroid in
+    device coordinates. ``origin='auto', origin_frame='head'`` uses an MNE
+    headshape sphere fit.
+    """
     picks = _resolve_opm_picks(
         info, picks, exclude, interpolate_bads=interpolate_bads
     )
@@ -460,12 +467,16 @@ def iterated_signal_space_separation(
 ):
     """Apply spatial itSSS and optional temporal tSSS to OPM MEG data.
 
-    When ``interpolate_bads=True``, the itSSS model is fit on good picked MEG
-    channels, reconstructs picked MEG channels marked bad, and clears only
-    those reconstructed MEG channels from ``raw.info['bads']``. itSSS can only
-    be applied once to a raw object. The temporal extension follows the
-    effective MATLAB reference implementation (`inner=phi_in`); ``mode`` is
-    retained for compatibility and future spatial divergences.
+    When ``origin='auto', origin_frame='meg'``, the expansion origin is the
+    selected sensor centroid in device coordinates. With
+    ``origin='auto', origin_frame='head'``, the expansion origin is taken from
+    an MNE headshape sphere fit. When ``interpolate_bads=True``, the itSSS
+    model is fit on good picked MEG channels, reconstructs picked MEG channels
+    marked bad, and clears only those reconstructed MEG channels from
+    ``raw.info['bads']``. itSSS can only be applied once to a raw object. The
+    temporal extension follows the effective MATLAB reference implementation
+    (`inner=phi_in`); ``mode`` is retained for compatibility and future
+    spatial divergences.
     """
     _validate_type(raw, BaseRaw, "raw")
     _check_option("mode", mode, ("paper", "matlab"))
@@ -513,7 +524,22 @@ def iterated_signal_space_separation(
     with raw_sss.info._unlock():
         if interpolate_bads:
             _reset_selected_meg_bads(raw_sss.info, info["ch_names"])
-        _mark_opmsss_method(raw_sss.info, "itsss")
+        _set_opmsss_metadata(
+            raw_sss.info,
+            "itsss",
+            rank=int(model["projector_rank"]),
+            condition=float(model["projector_condition"]),
+            int_order=int(int_order),
+            ext_order=int(ext_order),
+            n_iter=int(n_iter),
+            mode=str(mode),
+            origin=np.asarray(model["origin"], float).tolist(),
+            origin_frame=str(model["origin_frame"]),
+            origin_mode=str(model["origin_mode"]),
+            interpolate_bads=bool(interpolate_bads),
+            temporal_tsss=bool(corr_limit < 1.0),
+            corr_limit=float(corr_limit),
+        )
     raw_sss._projector = None
     return raw_sss, projector
 

@@ -26,6 +26,7 @@ from opmsss import (
     optimize_msss_origins,
     read_opmsss_projector,
 )
+from opmsss._description import _get_opmsss_metadata
 from opmsss.msss import (
     _MAG_D,
     _complex_spharm,
@@ -75,6 +76,12 @@ def _sample_origins(info, *, frame="meg"):
     center = np.mean(pos, axis=0)
     delta = np.array([[0.0, -0.01, 0.0], [0.0, 0.01, 0.0]])
     return center + delta
+
+
+def _get_single_opmsss_meta(info, method):
+    metas = [meta for meta in _get_opmsss_metadata(info) if meta.get("method") == method]
+    assert len(metas) == 1
+    return metas[0]
 
 
 def _matlab_parity_geometry():
@@ -227,7 +234,7 @@ def test_multiorigin_signal_space_separation_projects_meg_only(opm_raw):
     assert returned.method == "msss"
     assert_allclose(raw_sss.get_data(picks=meg_picks), want_meg, atol=1e-12)
     assert_allclose(raw_sss.get_data(picks=stim_picks), want_stim, atol=0.0)
-    assert "opmsss:msss" in str(raw_sss.info["description"])
+    assert _get_single_opmsss_meta(raw_sss.info, "msss")["method"] == "msss"
     assert raw_sss._projector is None
 
 

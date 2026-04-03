@@ -9,6 +9,8 @@ import pytest
 from numpy.testing import assert_allclose
 
 import mne
+from mne.bem import fit_sphere_to_headshape
+from mne.channels import make_dig_montage
 from mne._fiff.constants import FIFF
 from mne._fiff.pick import pick_info
 from mne.forward.forward import Forward
@@ -23,6 +25,7 @@ from opmsss import (
     compute_proj_amm,
     read_opmsss_projector,
 )
+from opmsss._description import _get_opmsss_metadata
 from opmsss.amm import (
     _compute_amm_model,
     _fit_amm_spheroid,
@@ -136,6 +139,42 @@ def _make_synthetic_opm_info(ch_names, pos, ori):
     return info
 
 
+def _get_single_opmsss_meta(info, method):
+    metas = [meta for meta in _get_opmsss_metadata(info) if meta.get("method") == method]
+    assert len(metas) == 1
+    return metas[0]
+
+
+def _add_headshape_points(info, *, center, radius):
+    phi = np.linspace(0.0, 2.0 * np.pi, 12, endpoint=False)
+    theta = np.linspace(0.35 * np.pi, 0.75 * np.pi, 12)
+    hsp = np.array(
+        [
+            center
+            + radius
+            * np.array(
+                [
+                    np.sin(tt) * np.cos(pp),
+                    np.sin(tt) * np.sin(pp),
+                    np.cos(tt),
+                ]
+            )
+            for pp, tt in zip(phi, theta)
+        ],
+        float,
+    )
+    montage = make_dig_montage(
+        nasion=center + np.array([0.0, radius, 0.0]),
+        lpa=center + np.array([-radius, 0.0, 0.0]),
+        rpa=center + np.array([radius, 0.0, 0.0]),
+        hsp=hsp,
+        coord_frame="head",
+    )
+    with info._unlock():
+        info["dig"] = montage.dig
+    return info
+
+
 def test_fit_spheroid_smoke(opm_raw):
     meg_picks = mne.pick_types(opm_raw.info, meg=True, exclude=[])
     info = pick_info(opm_raw.info, meg_picks)
@@ -201,6 +240,63 @@ def test_compute_proj_amm_fixed_origin_meg_head_equivalence(opm_raw):
     assert_allclose(proj_meg.operator, proj_head.operator, atol=1e-10)
 
 
+def test_compute_proj_amm_auto_head_uses_headshape_fit(opm_raw):
+    meg_picks = mne.pick_types(opm_raw.info, meg=True, exclude=[])
+    info = pick_info(opm_raw.info, meg_picks)
+    info = _add_headshape_points(
+        info,
+        center=np.array([0.01, -0.015, 0.04]),
+        radius=0.09,
+    )
+    _, origin_head, _ = fit_sphere_to_headshape(info, units="m", verbose=False)
+    projector = compute_proj_amm(
+        info,
+        int_order=2,
+        ext_order=1,
+        origin="auto",
+        origin_frame="head",
+    )
+    assert projector.params["origin_mode"] == "auto"
+    assert projector.params["origin_frame"] == "head"
+    assert_allclose(projector.params["origin"], origin_head, atol=1e-6)
+
+
+def test_adaptive_multipole_model_auto_head_uses_headshape_fit(opm_raw):
+    raw = opm_raw.copy()
+    meg_picks = mne.pick_types(raw.info, meg=True, exclude=[])
+    info = pick_info(raw.info, meg_picks)
+    info = _add_headshape_points(
+        info,
+        center=np.array([0.005, -0.01, 0.035]),
+        radius=0.085,
+    )
+    with raw.info._unlock():
+        raw.info["dig"] = info["dig"]
+    _, origin_head, _ = fit_sphere_to_headshape(raw.info, units="m", verbose=False)
+    _, projector = adaptive_multipole_model(
+        raw,
+        int_order=2,
+        ext_order=1,
+        origin="auto",
+        origin_frame="head",
+    )
+    assert_allclose(projector.params["origin"], origin_head, atol=1e-6)
+
+
+def test_compute_proj_amm_auto_head_requires_headshape(opm_raw):
+    info = pick_info(opm_raw.info, mne.pick_types(opm_raw.info, meg=True, exclude=[]))
+    with info._unlock():
+        info["dig"] = None
+    with pytest.raises((ValueError, RuntimeError), match="at least 4|digitization"):
+        compute_proj_amm(
+            info,
+            int_order=2,
+            ext_order=1,
+            origin="auto",
+            origin_frame="head",
+        )
+
+
 def test_adaptive_multipole_model_projects_meg_only(opm_raw):
     raw = opm_raw.copy()
     meg_picks = mne.pick_types(raw.info, meg=True, exclude=[])
@@ -219,8 +315,49 @@ def test_adaptive_multipole_model_projects_meg_only(opm_raw):
     assert_allclose(raw_amm.get_data(picks=meg_picks), model["exact_operator"] @ raw.get_data(picks=meg_picks))
     assert_allclose(raw_amm.get_data(picks=stim_picks), raw.get_data(picks=stim_picks), atol=0.0)
     assert raw_amm.info["projs"] == raw.info["projs"]
-    assert "opmsss:amm" in str(raw_amm.info["description"])
+    meta = _get_single_opmsss_meta(raw_amm.info, "amm")
+    assert meta["rank"] == model["rank"]
+    assert_allclose(meta["condition"], model["condition"])
+    assert meta["temporal_cca"] is False
+    assert meta["int_order"] == 2
+    assert meta["ext_order"] == 1
     assert raw_amm._projector is None
+
+
+def test_adaptive_multipole_model_description_preserves_user_text(opm_raw):
+    raw = opm_raw.copy()
+    with raw.info._unlock():
+        raw.info["description"] = "user-note"
+    raw_amm, _ = adaptive_multipole_model(raw, int_order=2, ext_order=1)
+    assert "user-note" in str(raw_amm.info["description"])
+    meta = _get_single_opmsss_meta(raw_amm.info, "amm")
+    assert meta["method"] == "amm"
+
+
+def test_adaptive_multipole_model_description_roundtrip(tmp_path, opm_raw):
+    raw_amm, _ = adaptive_multipole_model(opm_raw.copy(), int_order=2, ext_order=1)
+    fname = tmp_path / "amm-raw.fif"
+    raw_amm.save(fname, overwrite=True)
+    reloaded = read_raw_fif(fname, preload=True)
+    meta = _get_single_opmsss_meta(reloaded.info, "amm")
+    assert meta["rank"] > 0
+    assert np.isfinite(meta["condition"])
+    with pytest.raises(ValueError, match="already been applied"):
+        adaptive_multipole_model(reloaded, int_order=2, ext_order=1)
+
+
+def test_adaptive_multipole_model_temporal_metadata(opm_raw):
+    raw_amm, _ = adaptive_multipole_model(
+        opm_raw.copy(),
+        int_order=2,
+        ext_order=1,
+        corr_limit=0.95,
+        window=0.25,
+    )
+    meta = _get_single_opmsss_meta(raw_amm.info, "amm")
+    assert meta["temporal_cca"] is True
+    assert meta["corr_limit"] == pytest.approx(0.95)
+    assert meta["window"] == pytest.approx(0.25)
 
 
 def test_adaptive_multipole_model_interpolate_bads_reconstructs_and_clears(opm_raw):
@@ -324,6 +461,19 @@ def test_adaptive_multipole_model_rejects_reapplication(opm_raw):
     raw_amm, _ = adaptive_multipole_model(opm_raw.copy(), int_order=2, ext_order=1)
     with pytest.raises(ValueError, match="already been applied"):
         adaptive_multipole_model(raw_amm, int_order=2, ext_order=1)
+
+
+def test_adaptive_multipole_model_legacy_and_malformed_description_tags(opm_raw):
+    raw_legacy = opm_raw.copy()
+    with raw_legacy.info._unlock():
+        raw_legacy.info["description"] = "note || opmsss:amm"
+    with pytest.raises(ValueError, match="already been applied"):
+        adaptive_multipole_model(raw_legacy, int_order=2, ext_order=1)
+    raw_bad = opm_raw.copy()
+    with raw_bad.info._unlock():
+        raw_bad.info["description"] = "opmsss:{bad-json"
+    with pytest.raises(ValueError, match="OPM-SSS processing metadata"):
+        adaptive_multipole_model(raw_bad, int_order=2, ext_order=1)
 
 
 def test_compute_proj_amm_interpolate_bads_requires_enough_good_channels(opm_raw):

@@ -7,6 +7,7 @@ import numpy as np
 from scipy.linalg import orth, pinv, svd
 
 import mne
+from mne.bem import fit_sphere_to_headshape
 from mne._fiff.constants import FIFF
 from mne._fiff.pick import _picks_to_idx, pick_info
 from mne.forward.forward import Forward
@@ -14,7 +15,7 @@ from mne.io import BaseRaw
 from mne.transforms import Transform, apply_trans, invert_transform
 from mne.utils import _check_option, _validate_type, logger, verbose, warn
 
-from ._description import _check_no_opmsss_method, _mark_opmsss_method
+from ._description import _check_no_opmsss_method, _set_opmsss_metadata
 from .projector import OPMSSSProjector
 
 _AMM_SUPPORTED_COILS = (
@@ -759,6 +760,14 @@ def _check_origin(origin):
     return origin
 
 
+def _resolve_auto_origin(info, origin_frame, pos):
+    origin_frame = _normalize_origin_frame(origin_frame)
+    if origin_frame == "head":
+        _, origin_head, _ = fit_sphere_to_headshape(info, units="m", verbose=False)
+        return np.asarray(origin_head, float), "headshape"
+    return np.mean(np.asarray(pos, float), axis=0), "sensor"
+
+
 def _compute_amm_model(
     info,
     *,
@@ -774,7 +783,7 @@ def _compute_amm_model(
     _check_option("mode", mode, ("paper", "matlab"))
     origin = _check_origin(origin)
     origin_frame = _normalize_origin_frame(origin_frame)
-    fit_frame = "meg" if isinstance(origin, str) else origin_frame
+    fit_frame = origin_frame
     pos, ori = _get_amm_sensor_geometry(info, coord_frame=fit_frame)
     if good_mask is None:
         good_mask = _good_mask_from_bads(info)
@@ -787,8 +796,13 @@ def _compute_amm_model(
     if interpolate_bads and not np.any(good_mask):
         raise ValueError("All picked MEG channels are marked bad; cannot fit harmonics.")
     if isinstance(origin, str):
-        spheroid = _fit_amm_spheroid(pos, ori)
-        fit_origin = spheroid["origin"]
+        auto_origin, auto_mode = _resolve_auto_origin(info, fit_frame, pos)
+        if auto_mode == "headshape":
+            spheroid = _fit_amm_spheroid_with_origin(pos, ori, auto_origin)
+            fit_origin = np.asarray(auto_origin, float)
+        else:
+            spheroid = _fit_amm_spheroid(pos, ori)
+            fit_origin = spheroid["origin"]
         fit_mode = "auto"
     else:
         spheroid = _fit_amm_spheroid_with_origin(pos, ori, origin)
@@ -996,7 +1010,9 @@ def compute_proj_amm(
         behavior where the reference implementation diverges.
     origin : array-like, shape (3,) | 'auto'
         Spheroid origin. The default ``'auto'`` preserves the original AMM
-        behavior by fitting the origin from the selected sensors.
+        behavior by fitting the origin from the selected sensors in device
+        coordinates, or from a headshape sphere fit when
+        ``origin_frame='head'``.
     origin_frame : {'meg', 'device', 'head'}
         Coordinate frame for `origin` when a numeric origin is supplied.
         ``'meg'``/``'device'`` uses device coordinates.
@@ -1040,11 +1056,13 @@ def adaptive_multipole_model(
 
     The explicit default ``origin='auto', origin_frame='meg'`` preserves the
     original behavior of fitting the spheroid origin from the selected sensors
-    in device coordinates. Supplying a numeric origin instead uses the given
-    device or head coordinate frame. When ``interpolate_bads=True``, the AMM
-    model is fit on good picked MEG channels, reconstructs picked MEG channels
-    marked bad, and clears only those reconstructed MEG channels from
-    ``raw.info['bads']``. AMM can only be applied once to a raw object.
+    in device coordinates. With ``origin='auto', origin_frame='head'``, the
+    expansion origin is taken from an MNE headshape sphere fit. Supplying a
+    numeric origin instead uses the given device or head coordinate frame.
+    When ``interpolate_bads=True``, the AMM model is fit on good picked MEG
+    channels, reconstructs picked MEG channels marked bad, and clears only
+    those reconstructed MEG channels from ``raw.info['bads']``. AMM can only
+    be applied once to a raw object.
     """
     _validate_type(raw, BaseRaw, "raw")
     _check_no_opmsss_method(raw.info, "amm")
@@ -1085,7 +1103,23 @@ def adaptive_multipole_model(
     with raw_amm.info._unlock():
         if interpolate_bads:
             _reset_selected_meg_bads(raw_amm.info, info["ch_names"])
-        _mark_opmsss_method(raw_amm.info, "amm")
+        _set_opmsss_metadata(
+            raw_amm.info,
+            "amm",
+            rank=int(model["rank"]),
+            condition=float(model["condition"]),
+            int_order=int(int_order),
+            ext_order=int(ext_order),
+            reducerank=reducerank,
+            mode=str(mode),
+            origin=np.asarray(model["fit_origin"], float).tolist(),
+            origin_frame=str(model["fit_frame"]),
+            origin_mode=str(model["fit_mode"]),
+            interpolate_bads=bool(interpolate_bads),
+            temporal_cca=bool(corr_limit < 1.0),
+            corr_limit=float(corr_limit),
+            window=float(window),
+        )
     raw_amm._projector = None
     return raw_amm, projector
 
